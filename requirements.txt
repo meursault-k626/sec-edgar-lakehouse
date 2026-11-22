@@ -1,0 +1,22 @@
+# Core
+pyspark==3.5.9
+pyspark-dist-explore==0.1.8
+handyspark==0.2.2a1
+
+# Interop & performance (pandas ↔ Spark conversions)
+pandas==3.1.1
+numpy==2.5.5
+pyarrow==26.0.1
+
+# Notebook environment
+jupyterlab==4.6.6
+ipykernel==7.4.0
+
+# Visualisation (for EDA / plotting results pulled back as pandas)
+matplotlib==3.11.2
+seaborn==0.13.2
+bokeh==3.10.2
+
+# QOL: helps Jupyter locate a local Spark install
+findspark==2.0.1
+setuptools==84.2.1
