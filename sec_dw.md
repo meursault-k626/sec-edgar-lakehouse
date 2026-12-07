@@ -62,7 +62,9 @@ sec-edgar-lakehouse/
     │   ├── fx_monthly/                #   ARGCCUSMA02STM.json, … (6 monthly)
     │   ├── fx_ecb/                    #   PHP.json (Frankfurter, date-keyed map)
     │   ├── company_tickers_raw.json
-    │   └── company_tickers_lines.json
+    │   ├── company_tickers_lines.json
+    │   ├── sic_code_list.html         #   scraped page (444 codes, 14 offices)
+    │   └── sic_codes_lines.json       #   sic -> sector, industry
     ├── bronze/                        # Milestone 1
     │   ├── num.parquet/
     │   ├── sub.parquet/
@@ -91,10 +93,16 @@ sec-edgar-lakehouse/
 ## 1. Architecture & Data Flow
 
 ```mermaid
+%%{init: {'themeVariables': {
+  'primaryColor':'transparent',
+  'clusterBkg':'transparent',
+  'edgeLabelBackground':'transparent'
+}}}%%
 flowchart LR
     subgraph Raw["Raw Landing Zone (TSV & JSON)"]
         Z["2025q1..2026q3\n(sub, num, tag, pre .txt)"]
         T["company_tickers_lines.json"]
+        C["sic_codes_lines.json\n(scraped SEC SIC list)"]
     end
 
     subgraph Bronze["Milestone 1: Bronze Layer (Parquet + Quarantine)"]
@@ -111,12 +119,12 @@ flowchart LR
     end
 
     subgraph Gold["Milestone 3: Gold Layer (Narrow Analytics Mart)"]
-        D_COMP["gold/dim_company.parquet\n(Surrogate ID, CIK, Ticker, Sector, SIC,\nAddress Struct, filer_type, countryinc)"]
+        D_COMP["gold/dim_company.parquet\n(Surrogate ID, CIK, Ticker, SIC,\nsector + industry (SEC hierarchy),\nAddress Struct, filer_type, countryinc)"]
         F_FIN["gold/fact_financials.parquet\n(1 row per cik x period: 28 measures,\nUS-GAAP+IFRS coalesced, + 12 derived ratios)"]
     end
 
     Z -->|TODO 1: StructType &\nWildcard Read| Bronze
-    T -->|JSON Read| Silver
+    T & C -->|JSON Read + Broadcast Join| Silver
     B_SUB & B_NUM & B_TAG -->|TODO 2: F.when, F.split, struct,\ncreate_map, broadcast, Window| Silver
     S_FIL & S_FACTS & S_PS -->|TODO 3: Tag->Metric Coalesce,\nWindow Ranking, Pivot & Spark SQL| Gold
 ```
@@ -206,7 +214,66 @@ with open("data/raw/company_tickers_lines.json", "w", encoding="utf-8") as out:
 print(f"Wrote {len(data)} company ticker records to data/raw/company_tickers_lines.json")
 '
 
-echo "=== 3. Downloading FRED daily FX series ==="
+echo "=== 3. Downloading & parsing the SEC SIC code list ==="
+# Milestone 2 (TODO 2.2b) joins this to give every filing SEC's own `sector` (the
+# Office column) and a precise `industry` title, replacing the hand-rolled `sector`
+# ranges. No API key; same User-Agent rule as the rest of sec.gov.
+SIC_HTML="data/raw/sic_code_list.html"
+
+if [ ! -f "$SIC_HTML" ]; then
+    curl -fL -H "User-Agent: ${USER_AGENT}" -o "$SIC_HTML" \
+        "https://www.sec.gov/search-filings/standard-industrial-classification-sic-code-list"
+fi
+
+# There is NO csv/json endpoint for this list — it is an HTML page, so it has to be
+# scraped. What the page actually contains, measured rather than assumed:
+#   - one <table>, 445 <tr> rows = 1 header + 444 data rows
+#   - the header row uses <td><strong>, NOT <th>, so you cannot find it by tag
+#   - three columns: SIC Code | Office | Industry Title
+#   - codes run 100..9995 and are UNIQUE (0 duplicates)
+#
+# Two traps, both of which silently corrupt the `sector` column:
+#   1. HTML ENTITIES. Titles carry `&amp;` ("OIL & GAS"), offices too
+#      ("Office of Energy & Transportation"). Unescape or you get literal "&amp;".
+#   2. A NON-BREAKING SPACE (U+00A0). One office reads
+#      "Office of Finance or\xa0Office of Crypto Assets" — the second "Office of" is
+#      preceded by \xa0, not a space. A `\s`-based strip misses it, leaving TWO
+#      variants of one office and a phantom 15th category. Normalise \xa0 to a plain
+#      space BEFORE stripping; the two variants then collapse to one and the distinct
+#      office count is 14, not 15.
+#
+# The strip removes every "Office of " occurrence, so the compound values stay
+# readable: "Office of Finance or Office of Crypto Assets" -> "Finance or Crypto
+# Assets". Two values carry no prefix at all and pass through untouched:
+# "Industrial Applications and Services" (50 codes) and "Multiple Offices" (1).
+python3 -c '
+import json, re, html
+with open("data/raw/sic_code_list.html", encoding="utf-8") as f:
+    page = f.read()
+table = re.search(r"<table.*?</table>", page, re.S).group(0)
+rows = []
+for tr in re.findall(r"<tr.*?</tr>", table, re.S):
+    cells = [html.unescape(re.sub(r"<[^>]+>", "", c)).replace("\xa0", " ").strip()
+             for c in re.findall(r"<td.*?</td>", tr, re.S)]
+    # skips the header row and anything malformed: a data row has 3 cells and a
+    # numeric code. Do not skip by index — the header is not guaranteed to be first.
+    if len(cells) != 3 or not cells[0].isdigit():
+        continue
+    code, office, title = cells
+    office = re.sub(r"\bOffice of\s+", "", office)
+    rows.append({"sic": int(code),
+                 "sector": re.sub(r"\s+", " ", office).strip(),
+                 "industry": title})
+assert len(rows) > 400, f"only {len(rows)} SIC rows parsed — the page layout changed"
+assert len(rows) == len({r["sic"] for r in rows}), "duplicate SIC code in the list"
+with open("data/raw/sic_codes_lines.json", "w", encoding="utf-8") as out:
+    for r in rows:
+        out.write(json.dumps(r) + "\n")
+n_sec = len(set(r["sector"] for r in rows))
+print(f"Wrote {len(rows)} SIC codes, {n_sec} distinct sectors, to data/raw/sic_codes_lines.json")
+'
+
+echo "=== 4. Downloading FRED daily FX series ==="
 # Milestone 2 (TODO 2.6) converts non-USD filings to USD. FRED needs a free API key
 # from https://fredaccount.stlouisfed.org/apikeys — keep it in the ENVIRONMENT, never
 # in this script, which is the file you would commit.
@@ -240,36 +307,112 @@ echo "=== Done! Raw data ready in data/raw/ ==="
 
 ## 3. SEC EDGAR Raw File Reference
 
+Beside the quarterly directories sit three JSON reference files that are NOT part of
+SEC's bulk schema and behave differently from it: `company_tickers_lines.json`,
+`sic_codes_lines.json` (TODO 2.2b) and the FX payloads. The quarterly TSVs are
+immutable — a published quarter never changes — while these are current-state lookups
+that can move under you between runs. Both get joined as broadcast dimensions in
+Milestone 2; only the TSVs go through Bronze.
+
 Each `data/raw/202*q*/` directory contains four tab-delimited (`.txt`) files. They form a
 small relational schema: one filing header table, one tag dictionary, and two tables hanging
 off both of them — `num.txt` holding the *values* and `pre.txt` holding the *presentation*.
 
 ```mermaid
-flowchart TB
-    SUB["<b>sub.txt</b> — Submissions\n<i>one row = one filing</i>\n\nPK: adsh\n7,009 rows / 36 cols\ncik, name, sic, form, fy, fp, period"]
-    TAG["<b>tag.txt</b> — Taxonomy Tags\n<i>one row = one XBRL tag definition</i>\n\nPK: (tag, version)\n89,426 rows / 9 cols\ncustom, abstract, datatype, iord, crdr, tlabel"]
-    NUM["<b>num.txt</b> — Numbers\n<i>one row = one reported value</i>\n\nPK: (adsh, tag, version, ddate,\nqtrs, uom, segments, coreg)\n3,409,930 rows / 10 cols\n<b>value</b>, footnote"]
-    PRE["<b>pre.txt</b> — Presentation\n<i>one row = one statement line</i>\n\nPK: (adsh, report, line)\n769,822 rows / 10 cols\nstmt, plabel, negating, inpth, rfile"]
+%%{init: {'themeVariables': {
+  'primaryColor':'transparent',
+  'attributeBackgroundColorOdd':'transparent',
+  'attributeBackgroundColorEven':'transparent'
+}}}%%
+erDiagram
+    SUB {
+        string adsh PK "accession number — the hub key"
+        int    cik "company. NOT unique: ~6 filings each"
+        string name
+        int    sic
+        string form "10-K, 10-Q, 20-F, 6-K, S-1, 11-K, ..."
+        int    fy "the FILING's fiscal-year label"
+        string fp "FY, Q1, Q2, Q3"
+        int    period
+        int    filed
+        string accepted "timestamp — breaks `filed` ties"
+        int    nciks "co-registrants on this submission"
+        string _and_25_more "addresses, afs, wksi, instance, aciks"
+    }
+    TAG {
+        string tag PK "composite with version"
+        string version PK "taxonomy id, or `adsh` if filer-invented"
+        bool   custom "1 = filer extension, not standard"
+        bool   abstract "1 = a heading, carries NO value"
+        string datatype "monetary / perShare / shares / pure"
+        string iord "I = instant, D = duration"
+        string crdr "C = credit, D = debit"
+        string tlabel "human label"
+        string doc "definition prose"
+    }
+    NUM {
+        string adsh PK "FK -> SUB"
+        string tag PK "FK -> TAG"
+        string version PK "FK -> TAG"
+        string ddate PK "period end, yyyyMMdd as TEXT"
+        int    qtrs PK "0 = instant, 1-4+ = duration in quarters"
+        string uom PK "USD, CNY, shares, pure, Rate, even BTC"
+        string segments PK "NULL = consolidated. 8-part PK ends here"
+        string coreg PK "NULL = parent, else a subsidiary"
+        double value "THE NUMBER. null on 4.5% of rows"
+        string footnote
+    }
+    PRE {
+        string adsh PK "FK -> SUB"
+        int    report PK "which statement within the filing"
+        int    line PK "ordering within that statement"
+        string stmt "BS 256,642 CF 232,738 IS 147,447 EQ 93,103 ..."
+        bool   inpth "1 = parenthetical, not a face-value line"
+        string rfile "H (HTML) on every row this quarter"
+        string tag "FK -> TAG"
+        string version "FK -> TAG"
+        string plabel "the label AS RENDERED by this filer"
+        bool   negating "1 = displayed sign-flipped"
+    }
 
-    SUB -->|"FK: adsh\n1 : many (avg 487 facts)"| NUM
-    SUB -->|"FK: adsh\n1 : many (avg 110 lines)"| PRE
-    TAG -->|"FK: (tag, version)\n1 : many"| NUM
-    TAG -->|"FK: (tag, version)\n1 : many"| PRE
-    NUM <-->|"(adsh, tag, version)\nkey sets IDENTICAL — 692,225 each,\nzero orphans either way.\nJoin inflates up to 5x: one tag can\nsit on 5 statements."| PRE
-
-    classDef hub fill:#1f3b57,stroke:#4a90c2,stroke-width:2px,color:#fff
-    classDef fact fill:#1f4f3a,stroke:#4caf82,stroke-width:2px,color:#fff
-    classDef unused fill:#4a3b1f,stroke:#c2a04a,stroke-width:2px,color:#fff,stroke-dasharray:4 3
-    class SUB,TAG hub
-    class NUM fact
-    class PRE unused
+    SUB ||--o{ NUM : "adsh — 1 filing, ~487 facts"
+    SUB ||--o{ PRE : "adsh — 1 filing, ~110 statement lines"
+    TAG ||--o{ NUM : "(tag, version) — a definition, many values"
+    TAG ||--o{ PRE : "(tag, version) — a definition, many placements"
+    NUM }o--o{ PRE : "(adsh, tag, version) — MANY-TO-MANY, see below"
 ```
 
-Every foreign key above was checked against 2025q2 and holds with **zero orphans in either
-direction**: all 7,009 `adsh` values in `num.txt` and `pre.txt` exist in `sub.txt`, every
-`sub.adsh` has at least one row in both, and all 89,426 `(tag, version)` pairs used by
-`num.txt` and `pre.txt` exist in `tag.txt`. So the archive is internally consistent — you do
-not need orphan-rejection logic for these joins, only the null-`value` quarantine of Milestone 1.
+| File | Rows (2025q2) | Cols | Grain | In Bronze? |
+|---|---|---|---|---|
+| `sub.txt` | 7,009 | 36 | one filing | ✅ |
+| `tag.txt` | 89,426 | 9 | one tag definition, per taxonomy version | ✅ |
+| `num.txt` | 3,409,930 | 10 | one reported value | ✅ |
+| `pre.txt` | 769,822 | 10 | one statement line | ❌ **never ingested** |
+
+Every foreign key above was checked against 2025q2 and holds with **zero orphans in
+either direction**. Three things the ERD is telling you that a box diagram cannot:
+
+**`NUM`'s primary key is EIGHT columns.** Not `(adsh, tag)` — a single filing reports
+the same tag for several `ddate`s (comparative years), several `qtrs` (Q1 vs YTD vs
+FY), sometimes several `uom`, and once per segment. Every one of those columns is in
+the key, which is exactly why `segments IS NULL` is a filter and not a deduplication.
+
+**`NUM ↔ PRE` is many-to-many, not one-to-one.** Their `(adsh, tag, version)` key sets
+are IDENTICAL — 692,225 each, zero orphans either way — which tempts you into joining
+them. Do not: one tag can sit on up to 5 different statements in one filing, so the
+join inflates rows up to 5×. That is the relationship drawn as `}o--o{` above, and it
+is the reason `pre.txt` is the one file Bronze ignores.
+
+**`TAG` is a dictionary, not a dimension.** It defines tags; it does not describe
+companies or periods. Its value to this pipeline is a single column — `datatype` — which
+is what keeps per-share figures out of the FX path in Milestone 2. Joining to it for
+anything else costs a 7× fan-out (see the dedup warning in TODO 2.5b).
+
+The orphan check in detail: all 7,009 `adsh` values in `num.txt` and `pre.txt` exist in
+`sub.txt`, every `sub.adsh` has at least one row in both, and all 89,426 `(tag, version)`
+pairs used by `num.txt` and `pre.txt` exist in `tag.txt`. So the archive is internally
+consistent — you do not need orphan-rejection logic for these joins, only the
+null-`value` quarantine of Milestone 1.
 
 > **One caveat on `num.txt`'s primary key.** SEC documents the 8-column composite above as the
 > grain, but it is *not* quite unique in practice: 2025q2 has **39 duplicate keys**, all from a
@@ -718,6 +861,77 @@ spark.read.parquet("data/quarantine/num_rejected.parquet").groupBy("reject_reaso
 > you do not control, and the exercise is in chaining `when().otherwise()`, not in the
 > hit rate.
 
+#### Bronze layer ERD — what Milestone 1 leaves on disk
+
+Four tables, and the relationships are the ones SEC's own schema implies. Note what is
+NOT enforced: Parquet has no foreign keys, so every edge below is a convention your
+code has to honour. `num -> tag` is the dangerous one — it looks like a clean
+`(tag, version)` lookup and is in fact a 1-to-many fan-out until you dedupe.
+
+```mermaid
+%%{init: {'themeVariables': {
+  'primaryColor':'transparent',
+  'attributeBackgroundColorOdd':'transparent',
+  'attributeBackgroundColorEven':'transparent'
+}}}%%
+erDiagram
+    SUB_BRONZE {
+        string adsh PK "accession no, 1 row per filing"
+        int    cik FK "company, NOT unique here"
+        string name
+        int    sic "null on 1,244 periodic filings"
+        string form "10-K, 10-Q, 20-F, 6-K, S-1, ..."
+        int    fy "the FILING's label, unreliable"
+        string fp
+        int    filed
+        string accepted "timestamp, breaks filed ties"
+        int    nciks "co-registrant count"
+        string _and_26_more "addresses, afs, wksi, instance"
+    }
+    NUM_BRONZE {
+        string adsh FK "-> SUB_BRONZE"
+        string tag FK "-> TAG_BRONZE"
+        string version FK "-> TAG_BRONZE, = adsh when custom"
+        string ddate "yyyyMMdd STRING, not a date"
+        int    qtrs "0 instant, 4 annual flow"
+        string uom "USD, CNY, shares, pure, Rate, BTC"
+        string segments "NULL = consolidated (41.8%)"
+        string coreg "NULL = parent, not a subsidiary"
+        double value
+        string footnote
+    }
+    TAG_BRONZE {
+        string tag PK "composite with version"
+        string version PK "7x duplicated, MUST dedupe"
+        bool   custom
+        bool   abstract
+        string datatype "monetary / perShare / shares"
+        string iord "I instant, D duration"
+        string crdr
+        string tlabel
+    }
+    NUM_REJECTED {
+        string adsh
+        string tag
+        double value "NULL, which is why it is here"
+        string reject_reason "NULL_VALUE / BAD_ADSH / BAD_DDATE"
+    }
+
+    SUB_BRONZE  ||--o{ NUM_BRONZE   : "adsh — 1 filing, many facts"
+    TAG_BRONZE  ||--o{ NUM_BRONZE   : "(tag, version) — AFTER dedupe"
+    NUM_BRONZE  ||..o| NUM_REJECTED : "split, not joined — disjoint by value IS NULL"
+```
+
+| Table | Rows | Cols | Grain |
+|---|---|---|---|
+| `bronze/sub.parquet` | 46,484 | 36 | one filing |
+| `bronze/num.parquet` | 24,674,920 | 10 | one tagged fact, per filing/period/unit |
+| `bronze/tag.parquet` | 621,166 | 9 | one tag definition per taxonomy version |
+| `quarantine/num_rejected.parquet` | 1,151,682 | 11 | one rejected fact |
+
+`num` + `num_rejected` = 25,826,602, the raw `num.txt` line count. That identity is the
+one assertion worth keeping: it proves the quarantine split lost nothing.
+
 ---
 
 
@@ -803,7 +1017,22 @@ tickers_df = spark.read.json("data/raw/company_tickers_lines.json")
 # `40-F/A` and `10-KT/A` silently drops 7 restatements.
 PERIODIC_FORMS = ["10-K", "10-Q", "20-F", "40-F", "10-KT",
                   "10-K/A", "10-Q/A", "20-F/A", "40-F/A", "10-KT/A"]
+```
 
+| Form | Description |
+| :--- | :--- |
+| `10-K` | Annual report for U.S. domestic companies |
+| `10-Q` | Quarterly report for U.S. domestic companies |
+| `20-F` | Annual report for foreign private issuers |
+| `40-F` | Annual report for Canadian issuers (MJDS) |
+| `10-KT` | Transition report for U.S. companies changing fiscal year-end |
+| `10-K/A` | Amended annual report (`10-K`) |
+| `10-Q/A` | Amended quarterly report (`10-Q`) |
+| `20-F/A` | Amended foreign annual report (`20-F`) |
+| `40-F/A` | Amended Canadian annual report (`40-F`) |
+| `10-KT/A` | Amended transition report (`10-KT`) |
+
+```python
 # ORDER OF OPERATIONS MATTERS HERE. `form_base` must exist BEFORE the window is
 # applied, and the window must partition on `form_base`, NOT on `form`.
 #
@@ -836,13 +1065,18 @@ filings_clean = (
 # TODO 2.2: Classify `sic` (4-digit integer) into a human-readable `sector` column
 # using chained F.when() and .between() / .otherwise().
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Conditional DataFrame
+#   Column Operations" (the whole .when/.otherwise chain), and ch.II ->
+#   "DataFrame Column Operations" -> "Membership and range tests", which
+#   already works the null-`sic` trap on this exact column.
+#
 # Order matters twice over. First, the narrow technology and pharma ranges must be
 # tested BEFORE the wide 2000-3999 manufacturing range, or they are swallowed by it.
 # Second: `sic` is null for some filings, and `.between()` on a null yields null,
 # not False — so those rows fall all the way through to `.otherwise()` and get
 # mislabelled. Catch null `sic` explicitly as the FIRST branch. This is not a corner
-# case: 1,218 of the filings you keep (3.0%) have no `sic`, and without the null
-# branch every one of them is silently filed under "Other Services".
+# case: 1,235 of the 41,505 filings you keep (2.98%) have no `sic`, and without the
+# null branch every one of them is silently filed under "Other Services".
 filings_clean = filings_clean.withColumn(
     "sector",
     F.______(F.col("sic").______(), "Unknown")
@@ -864,8 +1098,111 @@ filings_clean = filings_clean.withColumn(
     .______("Other Services")
 )
 
+# TODO 2.2b: replace your `sector` with SEC's, and add `industry` beneath it.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.III -> "Performance
+#   improvements" -> "Broadcasting", and ch.IV -> "Data validation" ->
+#   "Validating via joins" / "Finding what failed validation — anti joins"
+#   for the unmatched-code check.
+#
+# The chain you just wrote WORKS, and writing it was the point — chained `.when()`,
+# `.between()` and the null trap are the skills this milestone practises. But the
+# column it produces is a judgement you would have to defend, and SEC publishes its
+# own. Measured on the 41,505 filings you keep, your ranges give:
+#   Finance & Real Estate 25.0% · Healthcare & Pharma 17.7% · Other Services 15.6%
+#   Manufacturing & Industrials 14.9% · Technology 12.4% · Retail 6.0%
+#   Energy & Utilities 5.4% · Unknown 3.0%
+# The weak spot is not the biggest bucket, it is the THIRD one: "Other Services" is a
+# 15.6% catch-all that means "none of my ranges matched". SEC's grouping has no such
+# residual — its largest sector is 12.7% and its catch-all ("Multiple Offices") is
+# 4.2% — and it is CITABLE rather than merely defensible.
+#
+# So the hierarchy becomes three real levels, all keyed off one column:
+#   sic        the 4-digit code          403 distinct in this dataset
+#   sector     SEC's Office grouping      14 buckets   <- a usable chart axis
+#   industry   SEC's exact title         444 values    <- drill-down only
+#
+# `datasets_dl.sh` §3 scrapes these to `data/raw/sic_codes_lines.json`, one record per
+# code: {"sic": 7372, "sector": "Technology", "industry": "SERVICES-PREPACKAGED
+# SOFTWARE"}.
+sic_lookup = spark.read.json("data/raw/sic_codes_lines.json")
+
+# RENAME BEFORE YOU JOIN. Both sides call the column `sector`, and `on="sic"` only
+# coalesces the JOIN key — every other name collision survives into the result. You
+# would end up with two `sector` columns, and `F.col("sector")` then raises
+# AMBIGUOUS_REFERENCE on the next line you write. (That is the same trap TODO 5.5 hits
+# with `cik`, arriving three milestones early.) Rename yours out of the way, keep it
+# only long enough to compare, then drop it.
+filings_clean = (
+    filings_clean
+    .withColumnRenamed("sector", "sector_ranges")        # yours, about to be dropped
+    .join(F.______(sic_lookup), on="sic", how="______")  # broadcast + left
+)
+
+# LOOK AT THE DISAGREEMENT BEFORE YOU DROP ANYTHING. This is the one run of the chain
+# above that earns its keep.
+filings_clean.groupBy("sector_ranges", "sector").count() \
+             .orderBy(F.desc("count")).show(25, False)
+#
+# Measured top rows, and read the 5th and 8th before anything else:
+#   sector_ranges (yours)        sector (SEC's)              count
+#   Healthcare & Pharma          Life Sciences                5135
+#   Finance & Real Estate        Finance                      4329
+#   Manufacturing & Industrials  Manufacturing                3770
+#   Technology                   Technology                   3632
+#   Finance & Real Estate        Real Estate & Construction   2560   <--
+#   Retail & Wholesale Trade     Trade & Services             2495
+#   Energy & Utilities           Energy & Transportation      2230
+#   Other Services               Trade & Services             2229   <--
+#
+# Two things your ranges got wrong, now visible:
+#   - Row 5: your single 6000-6799 range fused BANKING with REAL ESTATE. SEC keeps
+#     them apart, and they are not comparable businesses — a REIT's balance sheet
+#     looks nothing like a bank's. 2,560 filings were in the wrong peer group.
+#   - Row 8: 2,229 filings your chain could only call "Other Services" — the catch-all
+#     that means "none of my ranges matched" — are a real SEC sector, Trade & Services.
+# The 2000-3999 manufacturing range has the same problem in miniature: 2834 is Life
+# Sciences, 2800 is Industrial Applications, 3317 is Manufacturing, all one bucket
+# to you.
+
+# MEASURED BEFORE WRITING THE JOIN, which is the only reason a LEFT join is safe to
+# reason about here: your filings use 403 distinct `sic` values and the SEC list
+# covers **all 403** — zero unmatched codes. So the only nulls this join can produce
+# are the 1,235 filings that have no `sic` at all.
+#
+# Still LEFT, and still assert. SEC retires codes between revisions; an INNER join
+# would silently drop every filing on a retired code, and a dimension that loses rows
+# to a reference-data refresh is the worst kind of quiet failure.
+n_unmatched = filings_clean.filter(
+    F.col("sic").isNotNull() & F.col("industry").______()          # isNull
+).count()
+assert n_unmatched == ______, f"{n_unmatched} filings carry a sic absent from the SEC list"
+
+# Null `sic` gets the same word the chain above used, so "Unknown" means one thing
+# across all three levels of the hierarchy.
+filings_clean = (
+    filings_clean
+    .withColumn("sector",   F.______(F.col("sector"),   F.lit("Unknown")))
+    .withColumn("industry", F.______(F.col("industry"), F.lit("Unknown")))
+    .drop("sector_ranges")        # drop it ONLY after you have looked at the crosstab
+)
+
+# NOTE THE NULL ASYMMETRY YOU HAVE JUST CREATED, because it will confuse whoever
+# queries this next: `sic` stays NULL on those 1,235 filings, while `sector` and
+# `industry` read "Unknown". Both of these select the same rows —
+#     WHERE sic IS NULL
+#     WHERE sector = 'Unknown'
+# — and someone will write one expecting the other. The columns are filled rather
+# than left null because a dimension attribute that is null forces every consumer to
+# handle it; "Unknown" is a value they can group by. `sic` stays null because it is a
+# CODE, and inventing a code would be a lie.
+
 # TODO 2.3: Pack address columns into a nested StructType `business_address` and
 # filing metadata into a MapType `filing_meta`, then drop the old flat columns.
+#
+# READ FIRST: notes/pyspark-101 ch.II -> "Working with Structs" -> "Building
+#   complex columns" (F.struct, F.create_map), plus "Maps" and "Accessing
+#   nested fields" for dot access.
 #
 # A MapType has ONE value type for every entry. `inferSchema` typed `filed` as an
 # integer while `form` and `fp` are strings, so the three do not share a type as they
@@ -897,6 +1234,10 @@ filings_clean = (
 
 # TODO 2.4: Broadcast Join with `tickers_df` (columns: `cik_str`, `ticker`, `title`).
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "Ranking with `row_number()`" for the deterministic pick, plus ch.III ->
+#   "Performance improvements" -> "Broadcasting".
+#
 # One CIK can map to many tickers — preferred share classes, multiple common classes,
 # and ETF issuers that register dozens of products under one CIK. Check before you
 # write the join:
@@ -923,8 +1264,14 @@ filings_silver = filings_clean.______(
 
 # TODO 2.5: Clean `num_bronze` — the CONSOLIDATED, CURRENCY grain.
 #
-# THIS IS THE MOST IMPORTANT FILTER IN THE PROJECT. Measured in Bronze over
-# 24,674,920 rows:
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "DataFrame Column
+#   Operations" -> "Column string transformations" and "`ArrayType()` column
+#   functions" (F.split + .getItem), then ch.II -> "Window Functions" ->
+#   "Aggregates that keep every row" for the per-`adsh` counts behind
+#   `accounting_std_filing`.
+#
+# ---- THIS IS THE MOST IMPORTANT FILTER IN THE PROJECT ----------------------
+# Measured in Bronze over 24,674,920 rows:
 #     segments IS NOT NULL   14,349,405  (58.2%)
 #     segments IS NULL       10,325,515  (41.8%)
 # A majority of the feed is SEGMENT detail — revenue by region, by product line, by
@@ -1000,11 +1347,34 @@ filings_silver = filings_clean.______(
 # `us-gaap` tags in CNY — so filer-regime and taxonomy are independent facts.
 IS_CURRENCY = F.col("uom").rlike("^[A-Z]{3}$")   # excludes shares/pure/Rate/USD-per-share
 
-# Codes that satisfy the regex but are not money. Crypto tickers and XUA (ADB unit of
-# account) must never reach an FX conversion. Keep the list explicit rather than
-# trying to express "is a real currency" in a regex — a new ticker appearing is then a
-# visible assertion failure in Milestone 2, not a silently converted number.
-NOT_A_CURRENCY = ["BTC", "XRP", "ETC", "XUA", "XAU", "XAG", "XDR"]
+# Codes that satisfy the regex but are not money. Crypto tickers, XUA (ADB unit of
+# account) and the non-settlement USD variants must never reach an FX conversion. Keep
+# the list explicit rather than trying to express "is a real currency" in a regex — a
+# new ticker appearing is then a visible assertion failure in Milestone 2, not a
+# silently converted number.
+#
+# Measured in Bronze `num`, the codes that pass IS_CURRENCY but are not currencies:
+#     XRP 36 · ETC 18 · USS 4 · XUA 4 · USN 3 · BTC 2
+# `USN` (US Dollar, next day) and `USS` (same-day funds, withdrawn) are ISO-registered
+# but are not spot-tradeable, so no FX tier will ever hold a rate for them. XAU/XAG/XDR
+# appear zero times in this snapshot and are listed as forward guards only.
+#
+# Lowercase tickers — `Xlm` 15, `Zec` 14, `Sol` 9, and the spelled-out `Bitcoin`,
+# `Ethereum`, `Solana`, `Avalanche`, `Ripple` — already fail IS_CURRENCY's uppercase
+# regex, so they need no entry here. Do NOT relax that regex to case-insensitive.
+#
+# This predicate cannot be delegated to the TODO 2.5b `datatype` split. The 15
+# consolidated crypto rows in this snapshot are tagged `CryptoAssetNumberOfUnitsHeld`,
+# `CryptoAssetNumberOfUnits` and `QuantityOfEthereumClassic`, and every one carries
+# `datatype = 'decimal'` — not 'monetary', not 'perShare'. They are COUNTS OF COINS
+# (1,565.49 BTC; 118,387,200 XRP), quantities denominated in nothing. A `decimal` row
+# is invisible to a split that routes on 'monetary' vs 'perShare', so it lands in
+# whichever branch is written as the residual. Exclude them here, before the split.
+# These rows are NOT filtered out of `facts_silver`. They ride through TODO 2.6
+# unconverted and get `value_source = 'NOT_A_CURRENCY'`, and the Milestone 2 self-check
+# asserts they are still present. Dropping them here would hide a widening unit problem
+# instead of surfacing it — the whole point of keeping the list hand-maintained.
+NOT_A_CURRENCY = ["BTC", "XRP", "ETC", "XUA", "XAU", "XAG", "XDR", "USN", "USS"]
 IS_CONSOLIDATED = F.col("segments").______() & F.col("coreg").______()
 
 facts_silver = (
@@ -1042,6 +1412,10 @@ facts_silver = (
 
 # TODO 2.5b: build the per-share tag registry from `tag.txt`, and SPLIT the fact
 # stream on it BEFORE any FX touches it.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "DataFrame Column
+#   Operations" -> "Membership and range tests" (.isin, and why a collected
+#   list must be unpacked).
 #
 # `datatype` lives in tag.txt at (tag, version) grain. Reduce it to a tag-level verdict.
 # 10 tags appear as BOTH 'perShare' and 'monetary' across different taxonomy versions —
@@ -1098,11 +1472,21 @@ facts_pershare = (
 #   Tier 2  no USD row exists -> convert, into `value`, original pushed to `value_raw`.
 #   Tier 3  no FX series for that currency -> leave the row untouched and non-USD.
 #           Split this tier in two, because it holds two different problems:
-#             NO_FX_SERIES    a real currency with no daily FRED series. 25,511 rows
-#                             across 13 currencies (ARS 8,223 · COP 3,322 · CLP 3,281
-#                             · PEN 3,259 · ILS 2,392 · TRY 1,467 · VND 861 · PHP 836
-#                             · AED 678 · IDR 640 · KZT 540 · BDT 10 · AFN 2).
-#                             Convertible in principle; no source available here.
+#             NO_FX_SERIES    a real currency with no rate in ANY tier below. On
+#                             daily series alone that is 25,511 rows across 13
+#                             currencies — but READ ON before believing that number,
+#                             because tiers B, C and D exist precisely to shrink it
+#                             and they cover 8 of the 13:
+#                               tier B monthly  ARS 8,223 · COP 3,322 · CLP 3,281
+#                                               · ILS 2,392 · TRY 1,467 · IDR 640
+#                               tier C peg      AED 678
+#                               tier D ECB      PHP 836
+#                             What is left after all four tiers is 5 currencies,
+#                             4,672 rows: PEN 3,259 · VND 861 · KZT 540 · BDT 10
+#                             · AFN 2. PEN alone is 70% of the residue, so "add a
+#                             Peruvian sol source" is the single highest-value
+#                             extension to this pipeline — see tier D's note on BCRP.
+#                             Convertible in principle; no source wired up here.
 #             NOT_A_CURRENCY  17 rows that pass the ^[A-Z]{3}$ regex but are not money:
 #                             XRP 11 · ETC 2 · XUA 2 · BTC 2. These must NEVER be
 #                             converted, no matter what source is added later.
@@ -1110,7 +1494,8 @@ facts_pershare = (
 #           NO_FX_SERIES count is a coverage gap worth chasing, while a growing
 #           NOT_A_CURRENCY count means the unit filter needs tightening.
 #
-# WHICH RATE. `qtrs` already tells you the fact's type, so key the rate off it:
+# ---- WHICH RATE ------------------------------------------------------------
+# `qtrs` already tells you the fact's type, so key the rate off it:
 #   qtrs == 0   a balance-sheet INSTANT -> period-end SPOT rate at `ddate`
 #   qtrs >= 1   an income-statement FLOW -> AVERAGE of daily rates over the trailing
 #               qtrs*3 months ending `ddate`
@@ -1119,13 +1504,15 @@ facts_pershare = (
 # this dataset cannot support; that gap is why real translation differences land in
 # OCI. Out of scope, but know it exists.)
 #
-# GAP FILLING. FRED is business-daily. A fiscal year ending 2026-03-31 (a Saturday)
+# ---- GAP FILLING -----------------------------------------------------------
+# FRED is business-daily. A fiscal year ending 2026-03-31 (a Saturday)
 # has no observation, and an equi-join on `ddate` would silently DROP the fact — which
 # looks identical to a company that does not exist. Carry the PRIOR business day's
 # rate forward, never the next one: a forward-looking fill uses information that did
 # not exist at the reporting date.
 #
-# QUOTE DIRECTION — the landmine. FRED names most series <foreign>US = foreign units
+# ---- QUOTE DIRECTION -------------------------------------------------------
+# the landmine. FRED names most series <foreign>US = foreign units
 # per USD, but FOUR of the ones you need are quoted the other way. Normalize every
 # series to FOREIGN-UNITS-PER-USD at load. Get this backwards on JPY and you are off
 # by ~20,000x.
@@ -1151,9 +1538,11 @@ facts_pershare = (
 # Do not substitute a near-miss series. There is no ARS series, and DEXVZUS is the
 # Venezuelan bolivar, not the Argentine peso — a 20x error waiting to happen.
 #
-# CLOSING THE GAP — two more sources, each with a different rate quality.
+# ---- CLOSING THE GAP -------------------------------------------------------
+# Two more sources, each with a different rate quality.
 #
-# TIER B: FRED MONTHLY series. Six of the thirteen missing currencies have a monthly
+# ---- TIER B ----------------------------------------------------------------
+# FRED MONTHLY series. Six of the thirteen missing currencies have a monthly
 # OECD-style series, current through 2026-10 and quoted foreign-per-USD like DEX*:
 #     ARS ARGCCUSMA02STM   ·  COP COLCCUSMA02STM   ·  CLP CCUSMA02CLM618N
 #     TRY CCUSMA02TRM618N  ·  ILS CCUSMA02ILM618N  ·  IDR CCUSMA02IDM618N
@@ -1171,7 +1560,8 @@ facts_pershare = (
 # This is why `fx_rate_quality` exists. Never let a MONTHLY_AVG row be read as though
 # it were DAILY_SPOT.
 #
-# TIER C: HARD PEGS. A currency fixed to the dollar by central-bank decree needs no
+# ---- TIER C ----------------------------------------------------------------
+# HARD PEGS. A currency fixed to the dollar by central-bank decree needs no
 # series at all — just the published parity. In this dataset exactly one gap currency
 # qualifies:
 #     AED  3.6725 AED/USD   UAE Central Bank, fixed since November 1997
@@ -1184,15 +1574,20 @@ facts_pershare = (
 # all, not that it moves a little. Other true pegs (SAR 3.75, QAR 3.64, PAB 1.00)
 # have no facts here; add them the same way if a later quarter brings them.
 #
-# TIER D: ECB via Frankfurter (no key). PHP only — FRED has neither a daily nor a
+# ---- TIER D ----------------------------------------------------------------
+# ECB via Frankfurter (no key). PHP only — FRED has neither a daily nor a
 # monthly series for it, but Frankfurter spans 2017-12-29 to 2026-11-23. 836 facts,
 # all PLDT Inc., converting 100%. Its payload is a date-keyed MAP, not an array, so
 # it needs its own loader (TODO 2.6g).
 #
-# WHAT REMAINS UNCONVERTED, measured: 4,770 facts, 1.16%.
-#     PEN 3,259 · VND 861 · KZT 540 · BDT 10 · AFN 2
-#     plus ~90 facts in COVERED currencies whose `ddate` predates that series'
-#     FRED history (CAD 44 · CNY 19 · HKD 14 · EUR 12 · ARS 5 · BRL 2 · AUD 2)
+# WHAT REMAINS UNCONVERTED, measured: 4,727 facts, 1.15%.
+#     PEN 3,259 · VND 861 · KZT 540 · BDT 10 · AFN 2            = 4,672, no source
+#     plus ~55 facts in COVERED currencies whose `ddate` predates that series'
+#     FRED history (CAD · CNY · HKD · EUR · ARS · BRL · AUD)
+# Only the first group is a real limit. The second shrinks as you pull more history:
+# with `observation_start=2020-01-01` it is ~98 facts, with 2015-01-01 it is ~55. If
+# you change that parameter, this line and the FINAL COVERAGE block above both move —
+# which is the argument for asserting the SUM rather than hardcoding each tier.
 # No free historical daily source was found for the first group. open.er-api.com
 # carries all 166 currencies but serves LATEST rates only, which is useless for a
 # historical join. PEN is the biggest remaining gap at 3,259 facts (Credicorp,
@@ -1201,19 +1596,63 @@ facts_pershare = (
 #
 # FINAL COVERAGE, measured end to end:
 #     NATIVE_USD      8,847,032      no conversion needed
-#     DAILY_AVG         261,480      flows, trailing average of daily rates
+#     DAILY_AVG         261,523      flows, trailing average of daily rates
 #     DAILY_SPOT        122,481      instants, period-end daily rate
 #     MONTHLY_AVG        19,320      tier B
 #     PEGGED                678      tier C
-#     NO_FX_SERIES        5,606      genuinely unconvertible here
+#     NO_FX_SERIES        4,727      genuinely unconvertible here
+#       ^ 4,672 of these are the 5 currencies NO tier covers:
+#             PEN 3,259 · VND 861 · KZT 540 · BDT 10 · AFN 2
+#         The remaining 55 are facts whose currency IS covered but whose `ddate`
+#         predates the series history you downloaded, so the join finds no rate:
+#             CNY 19 · HKD 14 · EUR 12 · ARS 5 · BRL 2 · AUD 2 · CAD 1
+#         Note what that second list is NOT: every one of those currencies converts
+#         thousands of other facts successfully. A currency appearing here is not a
+#         broken tier — it is a handful of unusually old `ddate` values reaching past
+#         `observation_start`. Diagnose by date range, not by currency. That part
+#         moves with `observation_start` in datasets_dl.sh — pull more history and it
+#         shrinks toward 4,672. A download parameter, not a data limit.
+#
+#         DO NOT WRITE 5,606 HERE, which is the number you get before tier D runs.
+#         It still contains PHP's 836 facts, so listing it alongside ECB_DAILY_* 836
+#         counts PHP twice and the column sums to 9,257,450 against a stream of
+#         9,256,614 — an 836-row overcount. Two cross-checks catch it: the lines must
+#         sum to `facts_monetary.count()`, and 409,582 - 4,727 - 17 = 404,838, which
+#         is the converted total on the last line. Tier-by-tier tallies are easy to
+#         double-count as you add tiers; assert the sum instead of eyeballing it.
 #     NOT_A_CURRENCY         17      must never convert
-#     ECB_DAILY_*           836      tier D
-#   -> 404,795 of 409,582 non-USD facts = 98.83% (was 93.74% on daily alone)
+#     ECB_DAILY_*           836      tier D — PHP only (561 flows + 275 instants)
+#   -> 404,838 of 409,582 non-USD facts = 98.84% (was 93.74% on daily alone)
+#      and the eight lines sum to 9,256,614, the whole monetary stream.
+#
+# READ THE SHAPE OF THAT TABLE BEFORE REUSING ITS NUMBERS. It is a partition of the
+# monetary stream, but its rows come from TWO different columns. NATIVE_USD,
+# NO_FX_SERIES and NOT_A_CURRENCY are `value_source` values; DAILY_AVG, DAILY_SPOT,
+# MONTHLY_AVG, PEGGED and ECB_DAILY_* are `fx_rate_quality` values, and those five are
+# SUBDIVISIONS of the single `value_source` value FX_DERIVED:
+#     261,523 + 122,481 + 19,320 + 678 + 836 = 404,838 = FX_DERIVED
+# So `ECB_DAILY_*` is a sibling of DAILY_AVG, not of NO_FX_SERIES. The eight lines sum
+# correctly because the five quality tiers exactly replace FX_DERIVED — but never add
+# FX_DERIVED itself to this list, and never read ECB_DAILY_* as a fourth `value_source`
+# alongside the other three. The `value_source` table is only ever four rows:
+#     AS_FILED 8,847,032 · FX_DERIVED 404,838 · NO_FX_SERIES 4,727 · NOT_A_CURRENCY 17
+#
+# On tier D being one currency: PHP is 836 facts, 0.2% of everything converted, and it
+# gets a whole tier and a second rate source because FRED has no PHP series. That is
+# the precedent, not an oddity — and the measured NO_FX_SERIES breakdown above names
+# the next currency that deserves the same treatment. PEN is 3,259 facts, FOUR TIMES
+# PHP's volume, still unconverted, with a known publisher (BCRP). Tier D is already
+# built and proven; pointing it at PEN is the cheapest coverage win left here.
 
 # TODO 2.6a: load the FRED payloads and normalize every series to foreign-per-USD.
 # FRED returns {"observations":[{"date":...,"value":...}]} per series, so read the
 # directory with a schema and recover `series_id` from the FILENAME — the payload
 # does not repeat it.
+# READ FIRST: notes/pyspark-101 ch.II -> "Working with Structs" ->
+#   "Generating and flattening arrays" for F.explode over the observations
+#   array. NOT IN THE NOTES: F.input_file_name() and F.regexp_extract() —
+#   Spark docs for those two.
+#
 fx_raw = (
     spark.read.option("multiLine", True).json("data/raw/fx/*.json")
     .withColumn("obs", F.explode("observations"))
@@ -1249,6 +1688,11 @@ fx_daily = (
 )
 
 # TODO 2.6b: densify to every calendar day, carrying the prior observation forward.
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "Forward-filling with `last(ignorenulls=True)`". It is this exact
+#   pattern, including the unboundedPreceding frame and why no lookahead is
+#   possible.
+#
 calendar = (
     fx_daily.groupBy("currency")
     .agg(F.min("fx_date").alias("d0"), F.max("fx_date").alias("d1"))
@@ -1278,6 +1722,11 @@ fx_dense = (
 # and yields null, so the left join matches NOTHING and every single FX conversion is
 # silently skipped. `value_source` then says AS_FILED for rows that were never
 # converted, which is worse than a crash because it looks like success.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "`rangeBetween()` and the numeric-ordering requirement" (the cast-to-
+#   long-seconds trick) and "Frames — computing over a range of rows". NOT
+#   IN THE NOTES: F.date_format().
 #
 # Verify the shape before trusting it:
 #   facts_monetary.select("ddate").dtypes    # [('ddate', 'string')]
@@ -1346,6 +1795,11 @@ for q in [1, 2, 3, 4, 5, 6, 7, 8]:
 # not a technical limit — the same loop would happily build a 68-quarter window.
 # TODO 2.6e: TIER B — the six FRED MONTHLY series.
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "DataFrame Column
+#   Operations" -> "Date columns" for F.last_day(), then notes/pyspark-101
+#   ch.II -> "Generating and flattening arrays" for the F.sequence +
+#   F.explode day fill.
+#
 # A monthly observation is dated to the FIRST of its month but describes the whole
 # month. Expand it so every day in the month carries that month's figure, which makes
 # the join key identical in shape to tier A and means no special-casing downstream.
@@ -1399,13 +1853,28 @@ for q in [0, 1, 2, 3, 4, 5, 6, 7, 8]:
 
 # TODO 2.6f: TIER C — hard pegs. No series, just the decreed parity.
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "DataFrame Column
+#   Operations" -> "Where operations live — three homes" (F.lit), and ch.IV
+#   -> "Data validation" -> "Complex rule validation" for the does-it-
+#   actually-move peg test.
+#
 # Only add a currency here when the rate is FIXED, not merely stable. HKD is a band
 # (7.78-7.84 measured) and must keep its daily series.
+# Parities, not observations — a peg does not move, so there is no series to fetch
+# and no forward-fill to do. Only AED converts anything in this snapshot: 1,129 bronze
+# rows, 695 of them consolidated. The other three are carried anyway:
+#   SAR  58 bronze rows, 0 consolidated — every one carries segments or coreg, so
+#        IS_CONSOLIDATED drops them before FX. Present in the data, never converted.
+#        Do not read "58 rows exist" as "58 rows convert"; check the consolidated
+#        count before concluding a currency matters to this pipeline.
+#   QAR  0 rows.    PAB  0 rows.
+# Keeping them active costs only a few unused rows in `fx_rates` — a peg needs no
+# upstream source — and the quarter a filer first reports QAR, it already works.
 HARD_PEGS = {
     "AED": 3.6725,     # UAE Central Bank, fixed since November 1997
-    # "SAR": 3.75,     # no facts in this dataset; uncomment if a later quarter adds them
-    # "QAR": 3.64,
-    # "PAB": 1.00,
+    "SAR": 3.75,       # Saudi Central Bank, fixed since June 1986
+    "QAR": 3.64,       # Qatar Central Bank, fixed since July 2001
+    "PAB": 1.00,       # Panama — balboa is 1:1 with USD by law
 }
 
 # Reuse the existing date spine so a pegged currency covers exactly the same days as
@@ -1427,6 +1896,11 @@ for cur, parity in HARD_PEGS.items():
 
 # TODO 2.6g: TIER D — ECB daily rates via Frankfurter, for currencies FRED lacks.
 #
+# READ FIRST: notes/pyspark-101 ch.II -> "Working with Structs" ->
+#   "Accessing nested fields" (reading field names off an inferred schema).
+#   NOT IN THE NOTES: F.map_from_arrays() — this loader is the one genuinely
+#   new API in Milestone 2.
+#
 # PHP is the one currency here with no FRED series (daily or monthly) but a usable
 # free daily source. Frankfurter serves ECB reference rates, needs no API key, and
 # measured 2,278 observations spanning 2017-12-29 to 2026-11-23 — which starts
@@ -1441,6 +1915,13 @@ for cur, parity in HARD_PEGS.items():
 # `map_from_arrays` + `explode`. Inferring a schema with ~2,300 fields is slow but
 # happens once.
 ECB_CURRENCIES = ["PHP"]          # add more only if FRED genuinely lacks them
+
+# The residue no tier reaches: real currencies, convertible in principle, no source
+# wired up here. They stay non-USD and are labelled NO_FX_SERIES — expected, not a
+# defect. Declared as a binding so the Milestone 2 unit guard can tell "a currency we
+# knowingly do not cover" apart from "a unit we have never seen". Wiring up a PEN
+# source (BCRP) removes 3,259 of the 4,672 rows; drop it from this set when you do.
+NO_FX_EXPECTED = {"PEN", "VND", "KZT", "BDT", "AFN"}
 
 ecb_raw = spark.read.option("multiLine", True).json("data/raw/fx_ecb/*.json")
 
@@ -1517,6 +1998,11 @@ fx_rates.write.parquet("data/bronze/fx_rates.parquet", mode="overwrite")
 # TODO 2.6d: apply it. `value` always ends up USD; the as-filed figure moves to
 # `value_raw`. Every branch is guarded on `rate.isNotNull()` — a missed join must
 # leave the fact INTACT and visibly non-USD (recoverable), never null it.
+# READ FIRST: notes/clean-data-w-pyspark ch.III -> "Performance
+#   improvements" -> "Broadcasting" for the rate join, and ch.II ->
+#   "Conditional DataFrame Column Operations" for the when/otherwise
+#   ordering trap `value_source` depends on.
+#
 NEEDS_FX = (F.col("uom") != "USD") & F.col("rate").isNotNull()
 
 facts_usd = (
@@ -1549,6 +2035,10 @@ facts_usd = (
 # TODO 2.5c: the SHARE COUNT stream. `uom == "shares"`, so these fail IS_CURRENCY and
 # are not in the perShare registry either — a third category. A share count has no
 # currency, so it must never touch an FX rate; carry it unconverted.
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "DataFrame Column
+#   Operations" -> "Filtering data" and "Where operations live — three
+#   homes" (.startswith lives on the Column).
+#
 facts_shares = (
     num_bronze
     .filter(IS_CONSOLIDATED & (F.col("uom") == ______))        # "shares"
@@ -1560,6 +2050,10 @@ facts_shares = (
 facts_shares.write.parquet("data/silver/share_counts.parquet", mode="overwrite")
 
 # TODO 2.7: carry `accounting_std_filing` ONTO the filings table before writing it.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.IV -> "Data validation" ->
+#   "Validating via joins", and ch.III -> "Performance improvements" ->
+#   "Broadcasting".
 #
 # READ THIS EVEN IF YOU SKIP THE REST OF MILESTONE 2. Without it, Milestone 5 dies.
 #
@@ -1583,14 +2077,20 @@ filings_silver = filings_silver.join(
     F.______(std_by_filing), on="adsh", how="______"      # broadcast + left
 )
 
-# A LEFT join, not inner, and the nulls it produces are CORRECT. Measured: 35 filings
+# A LEFT join, not inner, and the nulls it produces are CORRECT. Measured: 30 filings
 # come back null — periodic filings that contain zero consolidated currency facts, so
 # they never appear in `facts_silver` at all (think a 10-K/A that restates only
-# footnotes). An inner join would silently DROP those 35 filings from `dim_filing`,
-# which is the opposite of what a provenance dimension is for. Count them so the
-# number is visible rather than discovered later:
+# footnotes). An inner join would silently DROP those 30 filings from `dim_filing`,
+# which is the opposite of what a provenance dimension is for.
+#
+# JOIN FROM `facts_silver`, NOT from `facts_monetary` or `facts_usd`. It matters by
+# exactly 5 filings: 45,626 filings have a consolidated currency fact, but only 45,619
+# have a MONETARY one, because 5 of the kept filings carry per-share figures and
+# nothing else. Taking the standard from the post-split stream would call those 5
+# filings "no taxonomy" when they plainly have one. The filing-level attribute belongs
+# to the whole fact stream, so derive it before TODO 2.5b divides it.
 n_no_std = filings_silver.filter(F.col("accounting_std_filing").isNull()).count()
-print("filings with no consolidated facts (null accounting_std_filing):", n_no_std)   # 35
+print("filings with no consolidated facts (null accounting_std_filing):", n_no_std)   # 30
 
 filings_silver.write.parquet("data/silver/filings_clean.parquet", mode="overwrite")
 facts_usd.write.parquet("data/silver/financial_facts.parquet", mode="overwrite")
@@ -1617,9 +2117,23 @@ print("consolidated only:", num_bronze.filter(IS_CONSOLIDATED).count())
 # Expect ~41.8% survival. If you see ~100%, your filter is not firing and every
 # aggregate downstream is inflated by segment detail.
 
-# No crypto or non-currency unit survived into the FX stream:
+# Non-currency units DO survive into `facts_usd` — unconverted and labelled. The
+# `show(60)` below will list XRP, ETC, XUA, BTC, and that is correct. What must never
+# happen is one of them being CONVERTED; that is asserted on `uom_raw` further down,
+# under the FX coverage guard. Assert here only that nothing outside the declared list
+# slipped past the regex:
 facts_usd.select("uom").distinct().orderBy("uom").show(60)
-assert facts_usd.filter(F.col("uom").isin("BTC", "XRP", "ETC")).count() == 0
+# All four FX tiers, plus the declared non-currencies, plus the NO_FX_SERIES residue
+# that TODO 2.6 leaves deliberately unconverted.
+# NOTE `.values()` on the two FRED dicts: they are keyed by SERIES ID (`DEXJPUS`),
+# and it is the VALUE that is the currency. `set(SERIES)` would build a set of FRED
+# series IDs, which no `uom` can ever match — the guard would then fire on every
+# legitimately converted currency. `HARD_PEGS` is keyed by currency, so it takes no
+# `.values()`.
+KNOWN_UNITS = (set(SERIES.values()) | set(MONTHLY_SERIES.values()) | set(HARD_PEGS)
+               | set(ECB_CURRENCIES) | set(NOT_A_CURRENCY) | NO_FX_EXPECTED | {"USD"})
+surviving = {r["uom"] for r in facts_usd.select("uom").distinct().collect()}
+assert surviving <= KNOWN_UNITS, f"unrecognised unit in the FX stream: {surviving - KNOWN_UNITS}"
 
 # FX must never have nulled a value:
 assert facts_usd.filter(F.col("value").isNull()).count() == 0
@@ -1637,17 +2151,32 @@ assert facts_usd.filter(F.col("value").isNull()).count() == 0
 # coverage ratio can.
 facts_usd.groupBy("value_source").count().orderBy(F.desc("count")).show()
 #   AS_FILED        8,847,032     native USD, no conversion needed
-#   FX_DERIVED        403,959     converted across all three rate tiers
-#   NO_FX_SERIES        5,606     real currency, no source available
+#   FX_DERIVED        404,838     converted across all FOUR rate tiers
+#   NO_FX_SERIES        4,727     real currency, no source wired up
 #   NOT_A_CURRENCY         17     must stay unconverted
+#
+# These four MUST sum to `facts_monetary.count()` = 9,256,614. Assert it rather than
+# reading it, because a tier-by-tier tally is the easiest thing in this milestone to
+# double-count: an earlier draft of this document reported NO_FX_SERIES as 5,606,
+# which still included PHP's 836 facts even though tier D converts them, and listing
+# both made the column overshoot the stream by exactly 836 rows.
+assert (facts_usd.groupBy("value_source").count()
+        .agg(F.sum("count")).first()[0] == facts_monetary.count())
 
 # The quality split is the more useful view, because it says HOW each number was made:
 facts_usd.groupBy("fx_rate_quality").count().orderBy(F.desc("count")).show()
-#   null (AS_FILED)  8,852,655
-#   DAILY_AVG          261,480     flows, trailing average of daily rates
-#   DAILY_SPOT         122,481     instants, period-end daily rate
+#   null             8,851,776     AS_FILED + NO_FX_SERIES + NOT_A_CURRENCY
+#   DAILY_AVG          261,523     tier A — flows, trailing average of daily rates
+#   DAILY_SPOT         122,481     tier A — instants, period-end daily rate
 #   MONTHLY_AVG         19,320     tier B — six FRED monthly series
 #   PEGGED                 678     tier C — AED at 3.6725
+#   ECB_DAILY_AVG          561     tier D — PHP flows
+#   ECB_DAILY_SPOT         275     tier D — PHP instants
+#
+# The six non-null rows sum to 404,838 = FX_DERIVED above. If they do not, a tier
+# either failed to load or is being counted twice. Note `null` here is NOT the same
+# population as AS_FILED: an unconverted non-USD row has no rate quality either, so
+# this bucket is the three non-converted `value_source` values added together.
 
 n_non_usd = facts_usd.filter(
     (F.col("uom_raw").isNotNull()) | (F.col("uom") != "USD")
@@ -1656,7 +2185,7 @@ n_derived = facts_usd.filter(F.col("value_source") == "FX_DERIVED").count()
 coverage = 100.0 * n_derived / n_non_usd
 print("FX coverage: %.2f%% (%d of %d non-USD facts)" % (coverage, n_derived, n_non_usd))
 
-# Measured 98.63% with all three tiers. The floor is set at 95 — above what daily
+# Measured 98.84% with all four tiers. The floor is set at 95 — above what daily
 # alone achieves (93.74%), so it also catches tier B or C silently failing to load.
 # A 0.00% result is the ddate join-key type bug.
 assert coverage > 95.0, \
@@ -1672,10 +2201,16 @@ for q, floor in [("DAILY_SPOT", 100000), ("DAILY_AVG", 200000),
     n = facts_usd.filter(F.col("fx_rate_quality") == q).count()
     assert n > floor, f"rate tier {q} contributed only {n} rows — did its source load?"
 
-# A pegged rate must be EXACTLY the parity, never a market quote that drifted in:
+# A pegged rate must be EXACTLY the parity, never a market quote that drifted in.
+# Check against HARD_PEGS rather than a literal: hardcoding AED's 3.6725 here passes
+# only while AED is the sole active peg, and silently starts failing every SAR, QAR or
+# PAB row the moment one converts.
+peg_map = F.create_map(*[x for k, v in HARD_PEGS.items()
+                         for x in (F.lit(k), F.lit(float(v)))])
 assert facts_usd.filter(
-    (F.col("fx_rate_quality") == "PEGGED") & (F.col("fx_rate") != 3.6725)
-).count() == 0
+    (F.col("fx_rate_quality") == "PEGGED")
+    & (F.col("fx_rate") != peg_map[F.col("uom_raw")])
+).count() == 0, "a PEGGED row carries something other than its declared parity"
 
 # Crypto must NEVER be converted, whatever gets added to SERIES later:
 assert facts_usd.filter(
@@ -1709,6 +2244,103 @@ filings_silver.filter(F.col("cik") == 70858).select("cik", "ticker").distinct().
 # No filing silently mislabelled by a null sic:
 filings_silver.groupBy("sector").count().orderBy(F.desc("count")).show()
 ```
+
+#### Silver layer ERD — what Milestone 2 leaves on disk
+
+Silver is still LONG. It keeps every tag, so the fact tables remain at one-row-per-fact
+and nothing has been narrowed to a metric yet. The one structural change is that the
+single `num` stream has been SPLIT THREE WAYS by unit type, because the three kinds of
+number cannot share an FX rule:
+
+```mermaid
+%%{init: {'themeVariables': {
+  'primaryColor':'transparent',
+  'attributeBackgroundColorOdd':'transparent',
+  'attributeBackgroundColorEven':'transparent'
+}}}%%
+erDiagram
+    FILINGS_CLEAN {
+        string adsh PK "1 row per (cik, form_base, fy, fp)"
+        int    cik FK
+        string company_name "F.upper(name)"
+        string ticker "broadcast join, shortest per cik"
+        int    sic FK "-> SIC_LOOKUP, null on 1,235"
+        string sector "SEC Office, 14 buckets"
+        string industry "SEC title, 444 values"
+        string form_base "/A stripped — the dedup key"
+        bool   is_amendment "the distinction form_base erased"
+        string accounting_std_filing "joined back from facts (TODO 2.7)"
+        struct business_address "country/state/city/zip"
+        map    filing_meta "form/fp/filed, all string-valued"
+        int    filed
+        string _and_24_more
+    }
+    SIC_LOOKUP {
+        int    sic PK "444 published, 403 present here"
+        string sector
+        string industry
+    }
+    FINANCIAL_FACTS {
+        string adsh FK "-> FILINGS_CLEAN"
+        string tag
+        string version
+        string ddate "still a yyyyMMdd STRING"
+        int    qtrs
+        string uom "always USD after tier 1-2"
+        double value "USD. overwritten by FX"
+        double value_raw "as-filed, NULL when no FX ran"
+        string uom_raw "native ccy, NULL when no FX ran"
+        double fx_rate
+        string value_source "AS_FILED/FX_DERIVED/NO_FX_SERIES/NOT_A_CURRENCY"
+        string fx_rate_quality "NULL unless a rate was applied"
+        string accounting_std "row-level: US-GAAP/IFRS/CUSTOM"
+        string accounting_std_filing "filing-level majority"
+    }
+    PER_SHARE_FACTS {
+        string adsh FK "-> FILINGS_CLEAN"
+        string tag "one of 855 perShare tags"
+        string ddate
+        int    qtrs
+        string per_share_uom "NATIVE ccy — never FX'd"
+        double value
+    }
+    SHARE_COUNTS {
+        string adsh FK "-> FILINGS_CLEAN"
+        string tag
+        string ddate
+        int    qtrs "0 outstanding, 4 wavg"
+        string uom "always 'shares'"
+        double value "unitless, no FX possible"
+    }
+    FX_RATES {
+        string uom PK "composite"
+        string ddate PK "yyyyMMdd STRING — matches the fact key"
+        int    qtrs PK "0 spot, 1-8 trailing average"
+        double rate "foreign per USD"
+        string fx_rate_quality "which tier produced it"
+    }
+
+    FILINGS_CLEAN   ||--o{ FINANCIAL_FACTS : "adsh"
+    FILINGS_CLEAN   ||--o{ PER_SHARE_FACTS : "adsh"
+    FILINGS_CLEAN   ||--o{ SHARE_COUNTS    : "adsh"
+    SIC_LOOKUP      ||--o{ FILINGS_CLEAN   : "sic — broadcast, 0 unmatched"
+    FX_RATES        ||--o{ FINANCIAL_FACTS : "(uom, ddate, qtrs) — the 3-part rate key"
+```
+
+| Table | Rows | Grain | FX |
+|---|---|---|---|
+| `silver/filings_clean.parquet` | 41,505 | one filing per company-period | — |
+| `silver/financial_facts.parquet` | 9,256,614 | one monetary fact | **converted to USD** |
+| `silver/per_share_facts.parquet` | 456,979 | one per-share fact | **never** — native ccy |
+| `silver/share_counts.parquet` | 598,032 | one share count | **never** — unitless |
+| `bronze/fx_rates.parquet` | 706,635 | one rate per (ccy, day, duration) | the rate table itself |
+
+Two things the diagram is making visible. **`FX_RATES` joins on three columns, not
+one** — that composite key is what mechanically enforces spot-for-instants and
+average-for-flows, so the accounting rule lives in the grain rather than in a
+conditional. And **the three fact tables are disjoint, not a hierarchy**: a tag lands
+in exactly one of them, decided by `tag.txt`'s `datatype` and `uom`, which is why
+`per_share_facts` can never be accidentally FX-converted.
 
 ---
 
@@ -1745,15 +2377,38 @@ once you have chosen Kimball.
 
 - **Star**: dimensions sit flat, one hop from the fact.
 - **Snowflake**: dimensions are themselves normalized into sub-dimensions
-  (`dim_company` → `dim_sic` → `dim_sic_division`).
+  (`dim_company` -> `dim_sic` -> `dim_sic_division`).
 
-**Use a star. Do not snowflake this.** The only real candidate is the SIC hierarchy:
-404 distinct SIC codes rolling up into 69 two-digit major groups, inside a 7,657-row
-dimension. Snowflaking it would save a trivial number of bytes — Parquet already
-dictionary-encodes repeated strings, so the `sector` string costs almost nothing
-repeated 7,657 times — while adding a join to every sector query. Kimball's own rule is
-to snowflake only when a dimension is genuinely enormous or its hierarchy is maintained
-by a separate system. Neither is true here. **Flatten SIC into `dim_company`.**
+**Use a star. Do not snowflake this.** The only real candidate is the SIC hierarchy,
+and after TODO 2.2b it is a genuine three-level one maintained by SEC rather than
+something this project invented:
+
+```
+sic  (403 distinct here, 444 published)  ->  sector (14)  ->  industry (444, 1:1 with sic)
+```
+
+That is textbook outrigger bait: pull `sector` and `industry` into a `dim_sic` of 444
+rows and have `dim_company` carry only the code. Three reasons not to, in increasing
+order of how much they matter:
+
+1. **It saves nothing.** Parquet dictionary-encodes repeated strings, so `sector`
+   repeated across 7,658 dimension rows costs almost nothing. The join it adds to
+   every sector query, by contrast, is paid forever by every consumer.
+2. **The hierarchy is not maintained by a separate system in any useful sense.** SEC
+   revises the list, but this project snapshots it as a file, so there is no live
+   source to stay normalized against. Kimball's rule for snowflaking — enormous
+   dimension, or externally-maintained hierarchy — is met by neither.
+3. **The decisive one: SCD2 already solves point-in-time classification, and only if
+   you flatten.** `sic` is in `SCD2_ATTRS` (TODO 5.2), and `sector` and `industry` are
+   pure functions of it, so a flattened `dim_company_scd2` can already answer "what
+   sector was this company in when it filed" — the 158 reclassifications measured in
+   TODO 3.1 each open a version for free. An outrigger would have to be Type 2 in its
+   own right to answer the same question; a Type 1 `dim_sic` would silently rewrite
+   every historical company's sector the next time SEC revises the list. You would be
+   adding a join to every query AND a second slowly-changing-dimension problem, in
+   order to normalize 444 rows.
+
+**Flatten the SIC hierarchy into `dim_company`.**
 
 > **Verdict for this project:** Silver = normalized atomic layer (Inmon-inspired).
 > Gold = **Kimball star schema**, flat conformed dimensions, no snowflaking.
@@ -1789,8 +2444,8 @@ and get caught. The gaps, with what each would cost to close:
    `fact_balance_instant` (instants), plus a joined view for BI. Correct by the book;
    costs analysts one extra join unless you ship the view.
 4. **SCD Type 2 on `dim_company`** — and the data genuinely asks for it: measured on
-   7,657 CIKs, **380** changed name, **389** changed filer status (`afs`), **228**
-   changed state, **182** changed SIC. Type 1 is actively discarding real history. With
+   7,658 CIKs, **377** changed name, **389** changed filer status (`afs`), **227**
+   changed state, **179** changed SIC. Type 1 is actively discarding real history. With
    SCD2 a 2025 fact joins to the company as it was *then*.
 5. **`dim_filing` for provenance** — **57,178 of 88,630** `(cik, ddate)` groups draw
 
@@ -1956,7 +2611,7 @@ Both schemas below were produced by running the Milestone 3 code in this documen
 against `data/bronze/` and printing `df.printSchema()` — they are the actual output,
 not a sketch. Row counts are from the same run.
 
-**`gold/dim_company.parquet` — 7,657 rows, one per CIK**
+**`gold/dim_company.parquet` — 7,658 rows, one per CIK**
 
 ```
 root
@@ -1980,8 +2635,9 @@ root
 | `cik` | `integer` | no | SEC Central Index Key. **The business key** — join on this, not `ticker`. |
 | `ticker` | `string` | **yes** | Primary listed symbol. Null for ~1,262 CIKs (16.8%) that are legitimately unlisted. Chosen deterministically (shortest, then alphabetical) because one CIK can carry many symbols. |
 | `company_name` | `string` | no | Uppercased registrant name. Type 1: the **most recent** name, so Facebook-era filings read "META PLATFORMS". |
-| `sector` | `string` | **no** | Derived from `sic` by TODO 2.2. `"Unknown"` when `sic` is null (1,218 filings) — never silently "Other Services". |
-| `sic` | `integer` | yes | SEC Standard Industrial Classification. Null for ~3.0% of filings. |
+| `sector` | `string` | **no** | **SEC's own** coarse grouping (the Office column), joined in TODO 2.2b with the `"Office of "` prefix stripped: 14 buckets, largest 12.7%, so it works as a chart axis. Citable rather than merely defensible. Two values keep no prefix (`"Industrial Applications and Services"`, `"Multiple Offices"`) and two are compound (`"Finance or Crypto Assets"`). `"Unknown"` on null `sic` — never a silent catch-all. |
+| `industry` | `string` | **no** | SEC's exact industry title, 444 distinct values (`"SERVICES-PREPACKAGED SOFTWARE"`). The fine level of the hierarchy: a **drill-down** attribute, never a `GROUP BY` default, because 444 legend entries is not a chart. `"Unknown"` on null `sic`. |
+| `sic` | `integer` | yes | SEC Standard Industrial Classification. Null for 2.98% of filings. Your data uses 403 distinct codes and the published list covers all 403. |
 | `business_address` | `struct` | no | Nested; access as `business_address.state`. The struct is non-null but every field inside can be null. |
 | `countryinc` | `string` | yes | Country of incorporation. Descriptive only — **never** derive `filer_type` from it (BROOKFIELD BUSINESS CORP files a 20-F with a US address). |
 | `filer_type` | `string` | no | `"FPI"` (20-F/40-F) or `"DOMESTIC"`. Derived from the filing **regime**, which is the reliable signal. |
@@ -2127,6 +2783,11 @@ facts_pershare = spark.read.parquet("data/silver/per_share_facts.parquet")
 # TODO 3.1: Build `dim_company` — firmographics, one row per CIK, with a distributed
 # surrogate key.
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Partitioning and Lazy
+#   Processing" -> "`monotonically_increasing_id()`" (why it is unique but
+#   NOT dense), and ch.II -> "Window Functions" -> "Ranking with
+#   `row_number()`".
+#
 # A CIK appears once per filing, so across 7 quarters each company arrives ~6 times
 # (max 15). Those rows are NOT identical: companies rename themselves and get
 # reclassified. Measure it before you dedupe:
@@ -2134,11 +2795,28 @@ facts_pershare = spark.read.parquet("data/silver/per_share_facts.parquet")
 #         F.countDistinct("company_name").alias("names"),
 #         F.countDistinct("sic").alias("sics")
 #     ).filter("names > 1 OR sics > 1").count()
-# 328 CIKs report more than one name and 160 more than one `sic` — and 131 of those
-# SIC changes cross a sector boundary, so `sector` moves with them. These are real
-# reclassifications with a DIRECTION, not noise: Blink Charging files sic 3790 through
-# 2025 then 3690 from its 2026 10-K, moving from "Manufacturing & Industrials" to
-# "Technology". Array Technologies (3990 -> 3674) and Ainos (2834 -> 3577) do the same.
+# Measured: **499** CIKs change at least one of the two — 377 report more than one
+# `company_name` and 179 more than one `sic`. Every one of those 179 also changes
+# `industry` (it is 1:1 with `sic`), and **158** cross a SEC `sector` boundary, so the
+# whole hierarchy moves with them.
+#
+# These are real reclassifications with a DIRECTION, not noise. 157 companies' FIRST
+# and LAST filing sit in different sectors:
+#     FORWARD INDUSTRIES      3089 Industrial Applications -> 6199 Finance or Crypto Assets
+#     ENZO BIOCHEM            8071 Industrial Applications -> 2836 Life Sciences
+#     SUNATION ENERGY         3661 Manufacturing           -> 1700 Real Estate & Construction
+#     PERSPECTIVE THERAPEUTICS 3841 Industrial Applications -> 2834 Life Sciences
+# Forward Industries is the one to look at: a plastics-products filer that re-registers
+# under a crypto-adjacent code. That is a business pivot, and a warehouse that reports
+# it as "always been Finance" is lying about the company's history.
+#
+# NOTE this is also where your sector CHOICE shows up in the numbers. Under the
+# hand-rolled ranges from TODO 2.2, Blink Charging's 3790 -> 3690 move crossed from
+# "Manufacturing & Industrials" to "Technology" and looked like a reclassification.
+# Under SEC's grouping both codes are plain "Manufacturing", so it is an industry
+# change and nothing more. Same data, different sector definition, different answer to
+# "how many companies were reclassified" — which is exactly why TODO 2.2b prefers the
+# definition you can cite over the one you invented.
 #
 # `.dropDuplicates(["cik"])` keeps an arbitrary one of those rows, so every sector
 # rollup depends on which row happened to survive and re-running can move companies
@@ -2146,8 +2824,8 @@ facts_pershare = spark.read.parquet("data/silver/per_share_facts.parquet")
 # latest row" are not just differently-arbitrary — one is wrong. Rank by `filed`
 # descending and keep rank 1: a Type 1 slowly-changing dimension, current state only.
 #
-# What this does NOT fix: a 2025 fact row now joins to a dimension that calls the
-# company Technology, so historical facts inherit present-day labels. That is the
+# What this does NOT fix: a 2025 fact row now joins to a dimension that calls Forward
+# Industries a Finance filer, so historical facts inherit present-day labels. That is the
 # accepted trade-off of Type 1. If you need a sector rollup correct AS OF each filing
 # you need Type 2 with valid_from/valid_to — out of scope, but this is the moment a
 # reviewer asks, so know the answer.
@@ -2155,7 +2833,8 @@ w_company = Window.______("cik").______(F.col("filed").______(), F.col("adsh"))
 
 dim_company = (
     filings_silver
-    .select("cik", "ticker", "company_name", "sector", "sic", "business_address",
+    .select("cik", "ticker", "company_name", "sic", "sector", "industry",
+            "business_address",
             "countryinc", "form_base", "filed", "adsh")
     .withColumn("_rn", F.______().over(w_company))
     .filter(F.col("_rn") == ______)
@@ -2176,6 +2855,9 @@ dim_company = (
 # TODO 3.2: Practice incremental surrogate-key offsetting.
 # Suppose a new batch of companies arrives (`new_companies_df`). Find the maximum
 # `company_sk` and assign IDs starting at `previous_max_id + 1`.
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Partitioning and Lazy
+#   Processing" -> "Adding IDs — the problem" and "Practical notes".
+#
 previous_max_id = dim_company.select("company_sk").rdd.______()[0]
 # Example offset formula: F.monotonically_increasing_id() + previous_max_id + 1
 #
@@ -2190,6 +2872,10 @@ previous_max_id = dim_company.select("company_sk").rdd.______()[0]
 # TODO 3.3: Declare the metric map. This is the heart of the simplification: it is the
 # only place a US-GAAP or IFRS tag name appears, and the order within each list IS the
 # precedence order.
+#
+# READ FIRST: notes/pyspark-101 ch.II -> "Working with Structs" -> "Maps"
+#   and "Building complex columns" (F.create_map + F.element_at, which is
+#   how a tag resolves to a metric).
 #
 # Precedence rule, applied inside each family: the most SPECIFIC standard tag first,
 # then the broader one, then the IFRS equivalent, then legacy spellings. Where two
@@ -2388,6 +3074,11 @@ FLOW_METRICS    = ["revenue", "net_income", "operating_income",
 
 # TODO 3.4: Build `fact_financials` — the wide table.
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" -> "The
+#   gap a window fills" and "Ranking with `row_number()`", then
+#   notes/pyspark-101 ch.III -> "Pivoting aggregations" for
+#   .groupBy().pivot().agg() and why an explicit value list matters.
+#
 # THE CENTRAL PROBLEM, and why a plain groupBy/pivot is wrong. Look at one real
 # filing first (Apple's FY2025 10-K, adsh 0000320193-25-000079, consolidated rows):
 #
@@ -2557,6 +3248,11 @@ fact_wide = (
 
 # TODO 3.4b: fold INSTANT and FY rows into ONE row per (cik, ddate).
 #
+# READ FIRST: notes/pyspark-101 ch.III -> "Pivoting aggregations" (the
+#   groupBy/agg half), and notes/clean-data-w-pyspark ch.II -> "DataFrame
+#   Column Operations" -> "Where operations live — three homes" for the
+#   aggregate functions.
+#
 # A balance sheet and an income statement for the same fiscal year end arrive as two
 # rows — period_type INSTANT and FY — because they come from different `qtrs`. An
 # analyst wants them side by side. Group once more and take the non-null value from
@@ -2585,6 +3281,11 @@ fact_financials = (
 # output with the deterministic tie-break below: ~6,110 companies, ~20,690
 # (cik, ddate) rows — 19,046 USD, then CNY 448, CAD 272, EUR 234, HKD 93, SGD 81, ...
 # Sanity-check Apple: FY2025 diluted EPS = 7.46.
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "Ranking with `row_number()`" — specifically the line "Add tie-breakers
+#   until the ordering is total". That IS the fix for the 717 multi-currency
+#   cells below.
+#
 PER_SHARE_ALL = [t for tags in PER_SHARE_TAGS.values() for t in tags]
 ps_tag_to_metric = F.create_map(*[
     x for m, tags in PER_SHARE_TAGS.items() for t in tags for x in (F.lit(t), F.lit(m))
@@ -2618,7 +3319,8 @@ assert len(PER_SHARE_ALL) == len(set(PER_SHARE_ALL)), "a tag maps to two EPS met
 #   2. Group by the GRAIN ONLY and carry the currency out as an AGGREGATE, so it can
 #      never split a row.
 #
-# WHAT NOT TO DO: do not rank USD first. It looks appealing — "prefer the audited
+# ---- WHAT NOT TO DO --------------------------------------------------------
+# Do NOT rank USD first. It looks appealing — "prefer the audited
 # USD figure" is the rule TODO 2.6 uses for monetary facts — but here it DISCARDS the
 # filer's native-currency EPS, which is the one thing `eps_uom` exists to preserve.
 # Measured, it halves the CNY population (439 -> 260) and pushes the currency mix
@@ -2652,6 +3354,10 @@ fact_financials = fact_financials.join(eps_resolved, on=["cik", "ddate"], how="l
 
 # TODO 3.4c-bis: share counts, same pattern, from the third Silver stream. These are
 # NOT monetary, so no `uom` column is needed — a share is a share.
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "Ranking with `row_number()`" again; the only new thing here is that one
+#   tag belongs to two metric families.
+#
 facts_shares = spark.read.parquet("data/silver/share_counts.parquet")
 # Build the map from the DEDUPED `_pairs` built with the registry (TODO 3.3), NOT by
 # re-flattening SHARE_COUNT_TAGS — that is the expression that raises
@@ -2682,6 +3388,10 @@ shares_resolved = (
 fact_financials = fact_financials.join(shares_resolved, on=["cik", "ddate"], how="left")
 
 # TODO 3.4d: ACCOUNTING-IDENTITY IMPUTATION — the cheapest coverage win available.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "DataFrame Column
+#   Operations" -> "Where operations live — three homes", which lists
+#   F.coalesce among the F.* functions.
 #
 # `liabilities` is the weakest balance-sheet metric at 90.3%, but that is an artifact
 # of tagging habit, not of missing information. Measured on annual instants:
@@ -2741,11 +3451,17 @@ identity_check.select(F.expr("percentile_approx(resid, array(0.5, 0.95, 0.99))")
 
 # TODO 3.4e: DERIVED METRICS — fill a sparse column from the identity behind it.
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "DataFrame Column
+#   Operations" -> "Where operations live — three homes" (F.coalesce) and
+#   ch.II -> "Conditional DataFrame Column Operations" for the `*_source`
+#   provenance columns.
+#
 # Same principle as the liabilities imputation: if a figure is computable from columns
 # already present, a null is a missed opportunity rather than missing data. Two cases
 # here, both measured, both with a provenance column.
 #
-# GROSS PROFIT. The `GrossProfit` tag alone reaches 40.1% of companies — too sparse to
+# ---- GROSS PROFIT ----------------------------------------------------------
+# The `GrossProfit` tag alone reaches 40.1% of companies — too sparse to
 # ship. But gross profit IS revenue minus cost of revenue, and `cost_of_revenue`
 # covers 52.4%. Taking the tag first and falling back to the subtraction reaches
 # **53.8%**. Still the weakest column in Gold, included because it is the headline
@@ -2795,6 +3511,11 @@ fact_financials = (
 fact_financials = fact_financials.drop("cost_of_revenue")
 
 # TODO 3.5: derive the ratios worth storing, and NOTHING else.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "Comparing neighbouring rows — `lag()` and `lead()`" for
+#   yoy_revenue_growth, and ch.II -> "Conditional DataFrame Column
+#   Operations" for the divide-by-zero guard.
 #
 # A ratio belongs in Gold only if it is used constantly and is easy to get wrong.
 # These two qualify; `current_ratio`, `roe`, `debt_to_equity` and the rest do not
@@ -2866,6 +3587,11 @@ fact_financials.write.parquet("data/gold/fact_financials.parquet", mode="overwri
 # TODO 3.6: register the views and answer the question the whole pipeline was for.
 # Notice what is NOT in this query: no tag names, no qtrs, no segments predicate, no
 # currency handling, no comparative-year ranking. All of it was done once, upstream.
+# READ FIRST: notes/big-data-fundamentals ch.III -> "Interacting with
+#   DataFrames using PySpark SQL" -> "Executing SQL queries" and "DataFrame
+#   API vs SQL queries", plus notes/clean-data-w-pyspark ch.I ->
+#   "Understanding Parquet" -> "Parquet and SQL".
+#
 fact_financials.______("financials")
 dim_company.______("companies")
 
@@ -2887,6 +3613,65 @@ spark.______("""
       AND f.period_end = (SELECT MAX(period_end) FROM financials f2 WHERE f2.cik = f.cik)
     ORDER BY revenue_bn DESC
     LIMIT 15
+""").show(truncate=False)
+
+# TODO 3.6b: use the hierarchy. The query above groups nothing — it is a leaderboard,
+# and it would have worked before TODO 2.2b existed. These two are the ones the
+# `sector`/`industry` pair actually unlocks, and they are different SHAPES of question:
+#
+# READ FIRST: notes/big-data-fundamentals ch.III -> "Interacting with
+#   DataFrames using PySpark SQL" -> "Summarising and grouping with SQL" and
+#   "Filtering rows with SQL". NOT IN THE NOTES: PERCENTILE_APPROX and SQL
+#   window functions.
+#
+#   sector  (14 buckets)  -> aggregate ACROSS companies. A GROUP BY, a chart axis.
+#   industry (444 values) -> rank WITHIN one peer set. A WHERE, or a partition.
+#
+# Sector-level: margin distribution per SEC sector. Note `is_additive` reasoning in
+# action — you cannot AVG a ratio across companies and call it the sector's margin, so
+# take the MEDIAN of the per-company ratios instead, which is what the percentile
+# function is for.
+spark.______("""
+    SELECT
+        c.sector,
+        COUNT(DISTINCT c.cik)                                   AS companies,
+        ROUND(SUM(f.revenue) / 1e9, 1)                          AS revenue_bn,
+        ROUND(PERCENTILE_APPROX(f.net_margin, 0.5) * 100, 1)    AS median_net_margin_pct,
+        ROUND(PERCENTILE_APPROX(f.roa, 0.5) * 100, 1)           AS median_roa_pct
+    FROM financials f
+    JOIN companies  c ON f.cik = c.cik
+    WHERE f.revenue > 0
+      AND f.net_margin IS NOT NULL
+      AND c.sector <> 'Unknown'
+    GROUP BY c.sector
+    HAVING COUNT(DISTINCT c.cik) >= 20          -- drop the 1-company sectors
+    ORDER BY revenue_bn DESC
+""").show(truncate=False)
+
+# Industry-level: the drill-down. Rank companies inside their OWN 444-value peer set,
+# which is the comparison an analyst actually wants — a software company's 70% gross
+# margin means nothing next to a grocer's 25%, and everything next to another
+# software company's 45%.
+spark.______("""
+    WITH ranked AS (
+        SELECT
+            c.industry, c.ticker, c.company_name,
+            f.gross_margin,
+            ______() OVER (PARTITION BY c.industry
+                           ORDER BY f.gross_margin DESC) AS rank_in_industry,
+            COUNT(*) OVER (PARTITION BY c.industry)       AS peers
+        FROM financials f
+        JOIN companies  c ON f.cik = c.cik
+        WHERE f.gross_margin IS NOT NULL
+          AND c.industry <> 'Unknown'
+    )
+    SELECT industry, ticker, company_name,
+           ROUND(gross_margin * 100, 1) AS gross_margin_pct, peers
+    FROM ranked
+    WHERE rank_in_industry = 1
+      AND peers >= 10              -- only industries with a real peer set
+    ORDER BY peers DESC
+    LIMIT 20
 """).show(truncate=False)
 ```
 
@@ -2968,7 +3753,74 @@ assert fact_financials.filter(F.col("net_margin").isin(float("inf"), float("-inf
 > way in an interview and the simplification reads as a design decision rather than a
 > gap.
 
----
+#### Gold layer ERD — what Milestone 3 leaves on disk
+
+Two tables, and the shape has inverted. Silver was LONG — metrics were rows. Gold is
+WIDE — metrics are columns, which is why there is no metric dimension here and nothing
+to join for one.
+
+```mermaid
+%%{init: {'themeVariables': {
+  'primaryColor':'transparent',
+  'attributeBackgroundColorOdd':'transparent',
+  'attributeBackgroundColorEven':'transparent'
+}}}%%
+erDiagram
+    DIM_COMPANY {
+        bigint company_sk PK "monotonically_increasing_id, NOT dense"
+        int    cik "the natural key — still present"
+        string ticker "null for non-listed filers"
+        string company_name
+        int    sic "null on 200 companies"
+        string sector "SEC, 14 buckets — chart axis"
+        string industry "SEC, 444 titles — drill-down"
+        string filer_type "FPI / DOMESTIC, from form_base"
+        string countryinc "descriptive ONLY, never the regime"
+        struct business_address
+    }
+    FACT_FINANCIALS {
+        int    cik FK "natural key, NOT company_sk — see M5"
+        string ddate PK "composite: (cik, ddate)"
+        date   period_end "ddate parsed. window on THIS"
+        int    fiscal_year "calendar year of period_end"
+        int    filed "MAX across resolved metrics"
+        double assets "23 monetary metrics, USD"
+        double liabilities
+        string liabilities_source "AS_FILED / IMPUTED_* — check it"
+        double revenue
+        double net_income
+        double _20_more_monetary
+        double eps_basic "NATIVE ccy, not USD"
+        double eps_diluted "NATIVE ccy, not USD"
+        string eps_uom "which ccy the two EPS are in"
+        double shares_outstanding "instant"
+        double shares_basic_wavg "flow"
+        double shares_diluted_wavg "flow"
+        double ebitda "DERIVED, not a filed tag"
+        string ebitda_source "OPINC_PLUS_DA / PRETAX_PLUS_INT_PLUS_DA"
+        double net_margin "11 more derived ratios"
+    }
+
+    DIM_COMPANY ||--o{ FACT_FINANCIALS : "cik — a NATURAL key join"
+```
+
+| Table | Rows | Cols | Grain |
+|---|---|---|---|
+| `gold/dim_company.parquet` | 7,658 | 12 | one company (Type 1, current state) |
+| `gold/fact_financials.parquet` | 32,227 | 50 | one (cik, ddate) — annual periods |
+
+Three things to read off this diagram, because each is a deliberate compromise that
+Milestone 5 then closes:
+
+- **The fact joins on `cik`, a natural key.** A strict star would carry
+  `company_sk`. That is the single biggest Kimball gap here, and it is why a 2025 fact
+  inherits 2026's sector label.
+- **`period_end` and `fiscal_year` are degenerate date attributes on the fact**, not a
+  `dim_date`. Fine for one grain, useless for "compare everyone's Q3".
+- **Flows and instants share a row.** `revenue` (qtrs=4) and `assets` (qtrs=0) sit side
+  by side because an analyst wants them together — two grains in one table, which
+  `fact_financials_annual` / `fact_balance_instant` separate in Milestone 5.
+
 ---
 
 ### Milestone 5: The Compliant Kimball Star — SCD2, Conformed Dimensions & the Enterprise Bus
@@ -3012,6 +3864,11 @@ facts_pershare = spark.read.parquet("data/silver/per_share_facts.parquet")
 # ============================================================================
 # TODO 5.1: dim_date — the conformed date dimension
 # ============================================================================
+# READ FIRST: notes/clean-data-w-pyspark ch.I -> "Intro to Data Cleaning
+#   with Apache Spark" -> "Example Spark schema" for StructType/StructField
+#   and the nullable flag the sentinel row depends on, plus
+#   notes/pyspark-101 ch.II -> "Generating and flattening arrays".
+#
 # Why this is first, and why it is not optional. Measured on consolidated facts:
 # 234 distinct `ddate` values across **13** distinct fiscal month-end patterns —
 #     1231: 39,430 filings · 0331: 26,539 · 0630: 20,643 · 0930: 11,530
@@ -3074,7 +3931,8 @@ dim_date = (
 # Append the sentinel row. Kimball: every dimension carries an "unknown" member so
 # facts never need a NULL foreign key.
 #
-# AND IT WILL NOT BUILD AS WRITTEN. `F.explode()` produces a column that Spark marks
+# ---- AND IT WILL NOT BUILD AS WRITTEN --------------------------------------
+# `F.explode()` produces a column that Spark marks
 # `nullable = False` — an exploded array element cannot be null, so Catalyst records
 # that in the schema. Reusing `dim_date.schema` for a row whose `calendar_date` IS
 # null therefore fails verification before any job runs:
@@ -3103,12 +3961,20 @@ dim_date = dim_date.unionByName(
 # ============================================================================
 # TODO 5.2: dim_company as SCD TYPE 2 — point-in-time correctness
 # ============================================================================
-# Milestone 3's Type 1 dimension overwrites history. Measured on the 7,657 CIKs that
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "Comparing neighbouring rows — `lag()` and `lead()`" and
+#   "The null-comparison trap — `eqNullSafe()`". Read the second one BEFORE
+#   writing the change detection; it is the whole bug. Then ch.II ->
+#   "DataFrame Column Operations" -> "Date columns" for F.date_sub().
+#
+# Milestone 3's Type 1 dimension overwrites history. Measured on the 7,658 CIKs that
 # file a periodic report, that is actively destroying information:
-#     380 CIKs report more than one `name`       (renames: Facebook -> Meta)
+#     377 CIKs report more than one `name`       (renames: Facebook -> Meta)
 #     389 CIKs report more than one `afs`        (accelerated-filer status changes)
-#     228 CIKs report more than one `stprba`     (HQ moves; `state_hq` below)
-#     182 CIKs report more than one `sic`        (reclassification; 131 cross a sector)
+#     227 CIKs report more than one `stprba`     (HQ moves; `state_hq` below)
+#     179 CIKs report more than one `sic`        (reclassification)
+#     179 CIKs report more than one `industry`   (1:1 with sic, so identical count)
+#     158 CIKs report more than one `sector`     (the sic change crossed a boundary)
 #      46 CIKs report more than one `countryba`  (`country_hq` below)
 # Under Type 1, Blink Charging's 2025 facts join to a dimension row that calls it
 # "Technology" because its 2026 10-K was reclassified. SCD2 fixes that: the 2025 fact
@@ -3123,7 +3989,26 @@ dim_date = dim_date.unionByName(
 # Start with ALL of these to SEE the churn, then read the note after TODO 5.2 step 4
 # and cut it down. The exercise is in making the choice, not in being handed it.
 SCD2_ATTRS = ["company_name", "sic", "sector", "country_hq", "state_hq", "afs"]
-# SCD2_ATTRS = ["company_name", "sic", "sector"]    # <- the considered version
+# SCD2_ATTRS = ["company_name", "sic"]              # <- the considered version
+#
+# NOTE WHAT IS AND IS NOT FREE TO TRACK HERE, because it is not obvious and it is the
+# only interesting question about this list.
+#
+# `sector` and `industry` are both PURE FUNCTIONS of `sic`. `sic` is
+# already tracked, so adding any of them to this list produces **zero** extra
+# versions: they can only change on a filing where `sic` changed, which already opens
+# a version. Tracking them costs nothing and buys a dimension that can answer "what
+# industry was this company classified under when it filed".
+#
+# The corollary is that `sector` is REDUNDANT in the list as it stands — it is
+# carried along for readability, not because it detects anything `sic` misses. Adding
+# `industry` is the same kind of redundancy, which is why the considered version
+# above tracks `sic` alone and lets both derived levels ride on it.
+#
+# `afs`, `state_hq` and `country_hq` are the opposite: independent of `sic`, volatile,
+# and each one genuinely manufactures versions (see the Bakkt walkthrough below).
+# That is the real distinction — not "how many attributes" but "is this attribute
+# derived from one you already track".
 
 # `countryba` and `stprba` DO NOT EXIST on `filings_silver`. TODO 2.3 packed them into
 # the `business_address` struct and dropped the flat columns, so selecting them by
@@ -3145,7 +4030,8 @@ snapshots = (
 # Step 2 — change detection. Compare each snapshot to the PREVIOUS one for that CIK
 # and keep only the rows where something actually changed.
 #
-# THE TRAP: use `eqNullSafe`, not `!=`. `sic` is null for 3.0% of filings, and
+# ---- THE TRAP --------------------------------------------------------------
+# Use `eqNullSafe`, not `!=`. `sic` is null for 3.0% of filings, and
 # `null != null` evaluates to NULL — which is not True, so a genuine null-to-null
 # non-change would be dropped, but worse, a null-to-value CHANGE is also NULL and
 # gets dropped too. `eqNullSafe` treats null as a comparable value, which is what
@@ -3191,7 +4077,7 @@ dim_company_scd2 = (
     .withColumn("company_sk", F.______())
 )
 
-# MEASURED RESULT, so you can check your own run: 9,278 versions over 7,657
+# MEASURED RESULT, so you can check your own run: 9,267 versions over 7,658
 # companies. All four integrity assertions below pass — one current row per CIK, zero
 # overlapping ranges, zero gaps, unique surrogate keys.
 #
@@ -3239,6 +4125,10 @@ spark.sql("""
 # ============================================================================
 # TODO 5.3: dim_filing — provenance, the gap a quant notices first
 # ============================================================================
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Conditional DataFrame
+#   Column Operations" for `filing_regime`, and ch.II -> "Partitioning and
+#   Lazy Processing" for `filing_sk`.
+#
 # NOTE THE POPULATION, which is deliberately WIDER than `fact_financials`. This counts
 # every consolidated fact on every periodic form — all tags, all `qtrs`, amendments
 # included — not the annual METRIC_TAGS subset Gold keeps. That is the right base for
@@ -3273,6 +4163,10 @@ dim_filing = (
 # ============================================================================
 # TODO 5.4: dim_metric — metric metadata, now that metrics are rows again
 # ============================================================================
+# READ FIRST: notes/clean-data-w-pyspark ch.I -> "Intro to Data Cleaning
+#   with Apache Spark" -> "Example Spark schema" (building a DataFrame from
+#   a Python list plus a DDL schema string).
+#
 # Milestone 3's Gold has no metric dimension, because there metrics are COLUMNS. The
 # long fact in TODO 5.6 makes them rows again, so a dimension earns its place — but
 # keyed on the CANONICAL metric, not on the raw XBRL tag. That is the difference
@@ -3352,6 +4246,11 @@ dim_metric = (
 # ============================================================================
 # TODO 5.5: the two GRAIN-SEPARATED fact tables
 # ============================================================================
+# READ FIRST: notes/clean-data-w-pyspark ch.IV -> "Data validation" ->
+#   "Validating via joins" for the point-in-time range join, and notes/big-
+#   data-fundamentals ch.III -> "Executing SQL queries" for the FULL OUTER
+#   view. The alias requirement is a Spark rule, in neither note.
+#
 # Kimball's rule: one grain per fact table. Flows (`qtrs = 4`, a duration) and instants
 # (`qtrs = 0`, a point in time) are different grains, and merging them — as Milestone 3
 # deliberately does in TODO 3.4b — means the table's grain statement needs a caveat.
@@ -3362,7 +4261,8 @@ dim_metric = (
 # SCD2 dimension on the validity range so each fact picks up the company version that
 # was live when the filing was made.
 #
-# THE RANGE JOIN. This is the one genuinely new join shape in this milestone:
+# ---- THE RANGE JOIN --------------------------------------------------------
+# This is the one genuinely new join shape in this milestone:
 #     fact.filed BETWEEN dim.valid_from AND dim.valid_to
 # It is not an equi-join, so Spark cannot hash it — expect a BroadcastNestedLoopJoin.
 # That is acceptable ONLY because `dim_company_scd2` is small (a few thousand rows);
@@ -3448,6 +4348,11 @@ spark.sql("""
 # ============================================================================
 # TODO 5.6: fact_metric_long — the DS / drill-down fact
 # ============================================================================
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "Window Functions" ->
+#   "Ranking with `row_number()`", and re-read "What a window actually is"
+#   before choosing the partition key — the `qtrs` bug below is entirely a
+#   partition-key mistake.
+#
 # Grain: one row per (company_sk, date_key, metric_sk). This is the table that lets a
 # data scientist pull an arbitrary metric set without a schema change, and lets an
 # analyst drill from a dashboard number to the exact XBRL tag behind it.
@@ -3512,6 +4417,10 @@ fact_metric_long = (
 # ============================================================================
 # TODO 5.7: write the star, then prove it is one
 # ============================================================================
+# READ FIRST: notes/clean-data-w-pyspark ch.IV -> "Data validation" ->
+#   "Complex rule validation" and "Finding what failed validation — anti
+#   joins" (the orphan checks are anti joins).
+#
 for name, df in [
     ("dim_date", dim_date), ("dim_company_scd2", dim_company_scd2),
     ("dim_filing", dim_filing), ("dim_metric", dim_metric),
@@ -3524,7 +4433,8 @@ for name, df in [
 
 **Self-Check Assertions (Milestone 5):**
 ```python
-# ---- SCD2 integrity. These four are the whole contract of a Type 2 dimension. ----
+# ---- SCD2 integrity --------------------------------------------------------
+# These four are the whole contract of a Type 2 dimension.
 
 # 1. Exactly ONE current row per CIK. More than one means the 9999-12-31 sentinel
 #    was applied to a non-terminal version.
@@ -3551,7 +4461,7 @@ assert dim_company_scd2.select("company_sk").distinct().count() == dim_company_s
 # And it is NOT one per company — if these are equal, you built a Type 1 by accident:
 print("versions:", dim_company_scd2.count(),
       "| companies:", dim_company_scd2.select("cik").distinct().count())
-# Measured with all six attributes tracked: 9,278 versions over 7,657 companies.
+# Measured with all six attributes tracked: 9,267 versions over 7,658 companies.
 # With only (company_name, sic, sector) tracked it should be substantially lower —
 # that difference IS the churn from the volatile attributes, and seeing both numbers
 # is the point of the exercise.
@@ -3566,7 +4476,7 @@ if multi:
                 "valid_from", "valid_to", "is_current", "version_num") \
         .orderBy("valid_from").show(truncate=False)
 
-# ---- Dimensional integrity ----
+# ---- Dimensional integrity -------------------------------------------------
 
 # Every dimension is one row per its declared key:
 assert dim_filing.count() == dim_filing.select("adsh").distinct().count()
@@ -3577,7 +4487,7 @@ assert dim_date.count() == dim_date.select("date_key").distinct().count()
 # the sentinel. If this is ~234 you built a distinct-values list, not a dimension:
 print("dim_date rows:", dim_date.count())      # 1990-2035 dense = 16,801 + 1 sentinel
 
-# ---- Surrogate keys only. THIS is the compliance assertion. ----
+# ---- Surrogate keys only. THIS is the compliance assertion. ----------------
 # A Kimball fact references dimensions by surrogate key; a natural key left on the
 # fact means `attach_keys` was not applied or did not drop it.
 for fname, fdf in [("annual", fact_financials_annual), ("instant", fact_balance_instant)]:
@@ -3586,7 +4496,7 @@ for fname, fdf in [("annual", fact_financials_annual), ("instant", fact_balance_
     assert "company_sk" in fdf.columns and "date_key" in fdf.columns, \
         f"{fname}: surrogate keys missing — was attach_keys() actually called?"
 
-# ---- Referential integrity: no orphan facts. Kimball's cardinal rule. ----
+# ---- Referential integrity: no orphan facts. Kimball's cardinal rule. ------
 # A null `company_sk` means the point-in-time range join found no live version for
 # that filing date — which points at a gap in the SCD2 validity ranges.
 for fname, fdf in [("annual", fact_financials_annual), ("instant", fact_balance_instant)]:
@@ -3595,7 +4505,7 @@ for fname, fdf in [("annual", fact_financials_annual), ("instant", fact_balance_
     n_nodate = fdf.filter(F.col("date_key").isNull()).count()
     assert n_nodate == 0, f"{fname}: {n_nodate} facts outside dim_date's range"
 
-# ---- Grain assertions, one per fact table ----
+# ---- Grain assertions, one per fact table ----------------------------------
 assert fact_financials_annual.groupBy("company_sk", "date_key").count().filter("count > 1").count() == 0
 assert fact_balance_instant.groupBy("company_sk", "date_key").count().filter("count > 1").count() == 0
 # The grain of `fact_metric_long` includes `qtrs` — see the warning in TODO 5.6.
@@ -3605,14 +4515,14 @@ assert fact_metric_long.filter("is_latest_for_period") \
          .groupBy("cik", "ddate", "metric", "______") \
          .count().filter("count > 1").count() == 0
 
-# ---- The BI view must not lose anyone. FULL OUTER, not inner. ----
+# ---- The BI view must not lose anyone. FULL OUTER, not inner. --------------
 n_wide = spark.sql("SELECT COUNT(*) c FROM vw_financials_wide").first()["c"]
 n_union = (fact_financials_annual.select("company_sk", "date_key")
            .unionByName(fact_balance_instant.select("company_sk", "date_key"))
            .distinct().count())
 assert n_wide == n_union, "vw_financials_wide dropped rows — is the join really FULL OUTER?"
 
-# ---- The range join must be a broadcast, not a shuffle ----
+# ---- The range join must be a broadcast, not a shuffle ---------------------
 # BroadcastNestedLoopJoin is expected and fine here (small dimension). A
 # SortMergeJoin or a CartesianProduct on this shape means the broadcast hint did not
 # take and the job will crawl.
@@ -3651,6 +4561,125 @@ assert dim_metric.filter("metric = 'eps_diluted'").first()["is_additive"] == Fal
 > discrete quarters by differencing consecutive YTD values — a `F.lag` over
 > (cik, fiscal_year) ordered by `qtrs`. That is the natural next milestone.
 
+#### Star schema ERD — what Milestone 5 leaves on disk
+
+Now the facts reference dimensions by SURROGATE key, and this is the first diagram in
+the document where every edge is a real star join. Four conformed dimensions, three
+facts at three different grains.
+
+```mermaid
+%%{init: {'themeVariables': {
+  'primaryColor':'transparent',
+  'attributeBackgroundColorOdd':'transparent',
+  'attributeBackgroundColorEven':'transparent'
+}}}%%
+erDiagram
+    DIM_DATE {
+        int    date_key PK "yyyyMMdd as int. 99991231 = unknown"
+        date   calendar_date "NULL only on the sentinel row"
+        int    year
+        int    quarter
+        int    month
+        bool   is_month_end
+        bool   is_quarter_end "CALENDAR, not fiscal"
+        bool   is_calendar_year_end
+    }
+    DIM_COMPANY_SCD2 {
+        bigint company_sk PK "one per VERSION, not per company"
+        int    cik "natural key, repeats across versions"
+        string company_name "TRACKED — opens a version"
+        int    sic "TRACKED — sector/industry ride on it"
+        string sector
+        string industry
+        string afs "TRACKED but VOLATILE — churns"
+        string state_hq "TRACKED but VOLATILE — churns"
+        date   valid_from "the filing date that opened it"
+        date   valid_to "9999-12-31 sentinel, never NULL"
+        bool   is_current
+        int    version_num
+    }
+    DIM_FILING {
+        bigint filing_sk PK
+        string adsh "the natural key an analyst pastes into EDGAR"
+        string form
+        string form_base
+        bool   is_amendment "as-filed vs as-restated, a WHERE clause"
+        string filing_regime "US_DOMESTIC/FOREIGN_20F/CANADIAN_40F/US_TRANSITION"
+        string accounting_std_filing "NULL on 30 fact-less filings"
+        int    filed_date_key FK "-> DIM_DATE"
+    }
+    DIM_METRIC {
+        bigint metric_sk PK
+        string metric "the CANONICAL name, not the XBRL tag"
+        string statement "INCOME/BALANCE_SHEET/CASH_FLOW/PER_SHARE/SHARE_COUNT"
+        bool   is_instant
+        bool   is_additive "what stops a BI tool summing EPS"
+        string sign_convention
+    }
+    FACT_FINANCIALS_ANNUAL {
+        bigint company_sk FK "-> DIM_COMPANY_SCD2, point-in-time"
+        int    date_key FK "-> DIM_DATE"
+        double revenue "FLOWS only — qtrs = 4"
+        double net_income
+        double operating_income
+        double operating_cash_flow
+    }
+    FACT_BALANCE_INSTANT {
+        bigint company_sk FK "-> DIM_COMPANY_SCD2"
+        int    date_key FK "-> DIM_DATE"
+        double assets "INSTANTS only — qtrs = 0"
+        double liabilities
+        double equity
+        double cash
+        string liabilities_source
+    }
+    FACT_METRIC_LONG {
+        int    cik "KEPT deliberately — drill-down needs it"
+        string ddate
+        string metric FK "-> DIM_METRIC"
+        string adsh FK "-> DIM_FILING, pastable into EDGAR"
+        string tag "the raw XBRL tag behind the number"
+        string version
+        int    qtrs "PART OF THE GRAIN — 1/2/3/4 differ"
+        double value_usd
+        double value_native
+        string uom_native
+        bool   is_latest_for_period "flag, NOT a filter"
+    }
+
+    DIM_COMPANY_SCD2 ||--o{ FACT_FINANCIALS_ANNUAL : "company_sk"
+    DIM_COMPANY_SCD2 ||--o{ FACT_BALANCE_INSTANT   : "company_sk"
+    DIM_DATE         ||--o{ FACT_FINANCIALS_ANNUAL : "date_key"
+    DIM_DATE         ||--o{ FACT_BALANCE_INSTANT   : "date_key"
+    DIM_DATE         ||--o{ DIM_FILING             : "filed_date_key — an outrigger"
+    DIM_METRIC       ||--o{ FACT_METRIC_LONG       : "metric"
+    DIM_FILING       ||--o{ FACT_METRIC_LONG       : "adsh"
+```
+
+| Table | Rows | Grain |
+|---|---|---|
+| `gold/dim_date.parquet` | 16,802 | one calendar day 1990–2035, + 1 sentinel |
+| `gold/dim_company_scd2.parquet` | 9,267 | one company **version** (7,658 companies) |
+| `gold/dim_filing.parquet` | 41,505 | one filing |
+| `gold/dim_metric.parquet` | 28 | one canonical measure |
+| `gold/fact_financials_annual.parquet` | 24,017 | one (company_sk, date_key) — **flows** |
+| `gold/fact_balance_instant.parquet` | 32,047 | one (company_sk, date_key) — **instants** |
+| `gold/fact_metric_long.parquet` | 2,335,749 | one (cik, ddate, metric, **qtrs**) |
+
+What changed versus Gold, and what deliberately did not:
+
+- **`company_sk` is per-version, so the same `cik` has several.** That is the whole
+  point: a 2025 fact joins to the company as it was in 2025. `COUNT(DISTINCT
+  company_sk)` is therefore NOT a company count — use `cik` for that.
+- **The two wide facts are grain-separated**, so neither mixes `qtrs = 0` with
+  `qtrs = 4`. `vw_financials_wide` FULL OUTER joins them back for analysts who want
+  the Gold shape, which is why it must be FULL and not INNER.
+- **`fact_metric_long` keeps `cik`, `ddate` and `adsh` on purpose.** Drill-down is its
+  job and a surrogate key cannot be pasted into EDGAR. It is the one table that
+  trades strict compliance for usability, and it says so.
+- **`qtrs` is part of its grain**, which is why `is_latest_for_period` must partition
+  on it — 208,390 cells span more than one duration.
+
 ---
 
 ### Milestone 6: Performance Engineering Benchmarks (For Your Resume Bullet Points)
@@ -3665,6 +4694,10 @@ from pyspark import StorageLevel
 from pyspark.sql.functions import udf, pandas_udf
 
 # TODO 4.0: Write `timed_best`, the helper every benchmark below uses.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.I -> "Immutability and Lazy
+#   Processing" -> "Lazy processing" — you cannot time a transformation,
+#   only an action. That is the whole reason this helper exists.
 #
 # A single timing run measures the wrong thing in three different ways: the first
 # Spark job in a session pays JVM startup and Catalyst codegen; the first read of a
@@ -3691,9 +4724,9 @@ def timed_best(fn, n=3, warmup=True):
 # thermal throttling), but alternating adds enough bookkeeping to obscure the point;
 # warm-up plus min-of-n removes the large biases.
 
-# ==============================================================================
+# ============================================================================
 # BENCHMARK 1: Explicit StructType Schema vs. inferSchema=True on 7 Quarters
-# ==============================================================================
+# ============================================================================
 # TODO 4.1: Time two real ingestions.
 # `spark.read.csv(...)` with an explicit schema launches NO Spark job — it only
 # builds a logical plan, and returns in milliseconds. `inferSchema=True` launches
@@ -3701,6 +4734,10 @@ def timed_best(fn, n=3, warmup=True):
 # the two calls as written therefore compares a job against a no-op and reports a
 # speedup of several hundred times, which is an artifact of laziness rather than a
 # measurement. Add an action to BOTH so each one actually reads all 7 quarters.
+#
+# READ FIRST: notes/clean-data-w-pyspark ch.III -> "Improve import
+#   performance" -> "Schemas" and "Import performance" (wildcards, and why
+#   inferSchema costs a second pass).
 #
 # Laziness is not the only trap here. Run these two once each in this order and
 # inference also absorbs the cold page-cache read of 5 GB of TSV, handing the
@@ -3730,9 +4767,9 @@ spark.read.csv("data/raw/202*q*/num.txt", sep="\t", header=True, inferSchema=Tru
 #      silently-integer date column bite you? (Think zip codes, CIKs with leading
 #      zeros, and anything you intend to `F.split` or substring.)
 
-# ==============================================================================
+# ============================================================================
 # BENCHMARK 2: Raw TSV vs. Parquet Predicate Pushdown & Column Pruning
-# ==============================================================================
+# ============================================================================
 def read_tsv_filtered():
     return (
         spark.read.csv("data/raw/202*q*/num.txt", sep="\t", header=True, schema=num_schema)
@@ -3789,9 +4826,9 @@ print(f"              rows: TSV={tsv_count} Parquet={pq_count}")
 #      predicates, or only one? (A pushed filter is a hint, not a guarantee — Spark
 #      still re-checks it above the scan.)
 
-# ==============================================================================
+# ============================================================================
 # BENCHMARK 3: Cold Read vs. Cached DataFrame (.cache / .is_cached / .unpersist)
-# ==============================================================================
+# ============================================================================
 # Benchmark the SILVER fact table, not Gold. Gold's `fact_financials` is one row per
 # company-period — tens of thousands of rows — which fits in cache instantly and
 # makes the cold/cached ratio meaningless. `silver/financial_facts.parquet` is the
@@ -3821,6 +4858,10 @@ gold_df = spark.read.parquet("data/silver/financial_facts.parquet")
 # TODO 4.2: Mark `gold_df` for caching, time the first .count() (populates cache),
 # then time the second .count() (served from memory), verify .is_cached, and .unpersist()
 #
+# READ FIRST: notes/clean-data-w-pyspark ch.III -> "Caching" — all of it,
+#   especially "Implementing caching" (cache() is lazy; the first action
+#   populates it) and "Disadvantages of caching".
+#
 # This is the ONE benchmark that must not use `timed_best`: its warm-up run would
 # populate the cache, so the "cold" timing would measure a cached read and the
 # ratio would collapse to ~1. The cold number here is inherently single-shot. If you
@@ -3840,9 +4881,9 @@ print("              storage level:", gold_df.storageLevel)
 #      MEMORY_ONLY, or something else? Compare against StorageLevel.MEMORY_AND_DISK.
 gold_df.______()
 
-# ==============================================================================
+# ============================================================================
 # BENCHMARK 4: Row-at-a-Time Python @udf vs. @pandas_udf vs. Native F.when()
-# ==============================================================================
+# ============================================================================
 sample_facts = spark.read.parquet("data/silver/financial_facts.parquet").select("adsh", "value")
 # Cache before the warm-up count, not just read it. A bare .count() warms only the OS
 # page cache; every timed variant below then still pays Parquet decode, which is
@@ -3873,6 +4914,10 @@ def best_of(col, n=3):
 # Note that Bronze already dropped null `value` rows, so the disagreement is latent
 # here and would only surface if you reused these on unfiltered data — which is
 # exactly how this kind of bug ships.
+# READ FIRST: notes/clean-data-w-pyspark ch.II -> "User Defined Functions"
+#   including "Important caveat — performance", and notes/pyspark-101 ch.II
+#   -> "User Defined Functions" -> "pandas UDF" for the vectorised variant.
+#
 
 # 4A. Standard Python @udf
 @udf(StringType())
@@ -3918,6 +4963,10 @@ t_native = best_of(tier_native)
 print(f"[Benchmark 4] Python @udf: {t_py_udf:.2f}s | @pandas_udf: {t_pd_udf:.2f}s | Native F.when: {t_native:.2f}s")
 
 # TODO 4.6: Prove the three agree before you quote any ratio from them.
+# READ FIRST: notes/clean-data-w-pyspark ch.IV -> "Data validation" ->
+#   "Finding what failed validation — anti joins" — an exceptAll both ways
+#   is the same idea.
+#
 check = (
     sample_facts
     .withColumn("a", tier_py_udf(F.col("value")))
