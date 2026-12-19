@@ -8,6 +8,36 @@ USER_AGENT="PySparkDataLakehouseProject developer@example.com"
 BASE_URL="https://www.sec.gov/files/dera/data/financial-statement-data-sets"
 QUARTERS=("2025q1" "2025q2" "2025q3" "2025q4" "2026q1" "2026q2" "2026q3")
 
+
+# START_YEAR=2021
+# CURRENT_YEAR=$(date +%Y)
+# CURRENT_QUARTER=$(( ($(date +%-m) - 1) / 3 + 1 ))
+
+# # Handle Q1 edge case: if current quarter is 1, max filing quarter is Q4 of the previous year
+# if [ "$CURRENT_QUARTER" -eq 1 ]; then
+#     MAX_YEAR=$((CURRENT_YEAR - 1))
+#     MAX_FILING_QUARTER=4
+# else
+#     MAX_YEAR=$CURRENT_YEAR
+#     MAX_FILING_QUARTER=$((CURRENT_QUARTER - 1))
+# fi
+
+# # Initialize an empty Bash array
+# QUARTERS=()
+
+# # Loop through each year and quarter
+# for (( year=START_YEAR; year<=MAX_YEAR; year++ )); do
+#     for q in 1 2 3 4; do
+#         # Stop once we pass the max filing quarter in the final year
+#         if [ "$year" -eq "$MAX_YEAR" ] && [ "$q" -gt "$MAX_FILING_QUARTER" ]; then
+#             break
+#         fi
+        
+#         QUARTERS+=("${year}q${q}")
+#     done
+# done
+
+
 echo "*** 1. Downloading SEC quarterly XBRL bundles (2025q1 - 2026q3) ***"
 for q in "${QUARTERS[@]}"; do
     zip_path="data/raw/${q}.zip"

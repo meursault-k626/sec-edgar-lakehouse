@@ -225,3 +225,13 @@ data/
 eda_data/
 data/raw/0
 notes/
+
+### Project: local scratch + download cruft ###
+# Spark scratch and spill
+spark-warehouse/
+metastore_db/
+derby.log
+.sparkspill/
+
+# Windows "mark of the web" sidecars from browser downloads
+*:Zone.Identifier

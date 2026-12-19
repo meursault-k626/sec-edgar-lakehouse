@@ -3229,6 +3229,13 @@ METRIC_NAMES = list(METRIC_TAGS.keys())
 # more than one filing date. TODO 3.4b then spends a second shuffle collapsing them
 # back down.
 #
+# STALE SCOPE: those three counts were measured BEFORE the annual-form filter above,
+# i.e. over all periodic forms including 10-Q. On the annual grain the table lands at
+# 32,227 rows, and 9,930 of the 33,909 (cik, ddate) groups draw metrics from more than
+# one filing — so the passenger-column split is real but smaller than 1.75x. The
+# argument is unchanged: `period_type` and `filed` are passengers, and each one splits
+# the output for nothing.
+#
 # It is NOT a correctness bug — the `F.max` collapse in 3.4b was verified to agree
 # with the clean grain on every row of net_income, operating_income, equity, revenue
 # and operating_cash_flow. It is a wasted wide shuffle of mostly-null rows.
@@ -4663,8 +4670,25 @@ erDiagram
 | `gold/dim_filing.parquet` | 41,505 | one filing |
 | `gold/dim_metric.parquet` | 28 | one canonical measure |
 | `gold/fact_financials_annual.parquet` | 24,017 | one (company_sk, date_key) — **flows** |
-| `gold/fact_balance_instant.parquet` | 32,047 | one (company_sk, date_key) — **instants** |
-| `gold/fact_metric_long.parquet` | 2,335,749 | one (cik, ddate, metric, **qtrs**) |
+| `gold/fact_balance_instant.parquet` | 31,411 | one (company_sk, date_key) — **instants** |
+| `gold/fact_metric_long.parquet` | 2,335,749 | one (cik, ddate, metric, **qtrs**, version) — see note |
+
+> **Two of these counts were measured after the fact and corrected.** Both are the kind
+> of figure this document's own working rule says to check before building on it.
+>
+> - **`fact_balance_instant` is 31,411, not the 32,047 an earlier draft tabulated.**
+>   31,411 is exactly the number of `fact_financials`'s 32,227 rows carrying `assets` or
+>   `equity`, which is this table's own filter; the same filter reproduces
+>   `fact_financials_annual`'s 24,017 exactly. The 32,047 had no derivation recorded and
+>   appears to predate the annual-form filter in TODO 3.4.
+> - **`fact_metric_long` is NOT unique on (cik, ddate, metric, qtrs).** It keeps full
+>   restatement history — up to 16 versions of one fact — so the version is part of the
+>   grain. Filtered to `is_latest_for_period = True` it is exactly unique at 1,470,760
+>   rows. Quote the grain with the flag, or quote 1,470,760.
+>
+> **Do not quote 2,335,749 beside the annual figures above.** This table is the
+> all-forms drill-down and is 68.5% sourced from 10-Q filings by design; every other
+> row in the table is annual-only. Two populations — one per claim.
 
 What changed versus Gold, and what deliberately did not:
 

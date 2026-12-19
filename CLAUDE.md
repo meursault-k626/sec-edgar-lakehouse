@@ -100,6 +100,11 @@ These are documented at length in `sec_dw.md`; this is the index.
   (`filed` ties; add `accepted`, then a unique column).
 - Per-share values carry a **bare currency** `uom` (`USD`, not `USD/shares`), so EPS
   passes a currency filter and would be FX-converted without the `datatype` split.
+- **`qtrs` does not imply an annual form.** A 10-Q carries `qtrs=4` trailing-twelve-month
+  rows and `qtrs=0` balance-sheet rows, so a `qtrs IN (0,4)` filter passes every
+  quarterly filing through. `fact_financials` is annual-grain and needs an explicit
+  `form_base IN ('10-K','20-F','40-F','10-KT')`; without it the table lands at ~79k rows
+  instead of 32,227. 28,361 of 41,505 filings are 10-Qs.
 
 ## Working rules for this repo
 
@@ -125,7 +130,7 @@ Measured end-to-end; safe to cite without re-deriving.
 | Bronze | `sub` 46,484 · `num` 24,674,920 · `tag` 621,166 · quarantine 1,151,682 (sum = 25,826,602 raw lines) |
 | Silver | `filings_clean` 41,505 · `financial_facts` 9,256,614 · `per_share_facts` 456,979 · `share_counts` 598,032 · `fx_rates` 706,635 |
 | Gold | `dim_company` 7,658 · `fact_financials` 32,227 rows / 50 cols, over 7,276 CIKs |
-| Star | `dim_date` 16,802 · `dim_company_scd2` 9,267 versions over 7,658 companies · `dim_filing` 41,505 · `dim_metric` 28 · annual 24,017 · instant 32,047 · long 2,335,749 |
+| Star | `dim_date` 16,802 · `dim_company_scd2` 9,267 versions over 7,658 companies · `dim_filing` 41,505 · `dim_metric` 28 · annual 24,017 · instant **31,411** · long 2,335,749 (1,470,760 at `is_latest_for_period`) |
 | FX | `AS_FILED` 8,847,032 · `FX_DERIVED` 404,838 · `NO_FX_SERIES` 4,727 · `NOT_A_CURRENCY` 17 → 98.84% of non-USD converted |
 | SIC | 403 distinct codes in the filings, all covered by the 444-row published list; 14 sectors, 444 industries |
 
