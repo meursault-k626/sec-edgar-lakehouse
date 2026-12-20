@@ -226,6 +226,19 @@ eda_data/
 data/raw/0
 notes/
 
+# ...except the built Gold layer, which is published so the warehouse can be
+# inspected without running the pipeline. Negations need the parent dir
+# re-included first, or git never descends into it.
+!data/
+data/*
+!data/gold/
+!data/gold/**
+
+# Spark writes CRC sidecars and _SUCCESS markers next to each part file;
+# they are build artefacts, not data.
+data/gold/**/.*.crc
+data/gold/**/_SUCCESS
+
 ### Project: local scratch + download cruft ###
 # Spark scratch and spill
 spark-warehouse/
